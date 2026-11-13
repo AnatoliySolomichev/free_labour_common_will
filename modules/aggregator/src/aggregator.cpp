@@ -77,6 +77,8 @@ struct AggregatorStorage::Impl {
     MDB_dbi  dbi_kpath = 0; // keypaths: signing_key(32)‖blake2b(bytes)(32) → node path bytes
     MDB_dbi  dbi_arr   = 0; // arrivals: block_hash → first seen here (int64, little-endian)
     MDB_dbi  dbi_fork  = 0; // forks:    block_hash → CBOR(Block), a rival at a taken address
+    MDB_dbi  dbi_frk_br = 0; // branch_rival: chain(32)‖node(4) → the rival's block_hash
+    MDB_dbi  dbi_kp_ord = 0; // keypath_order: signing_key‖hash(bytes) → seq(8); 0x00 → the last seq
 };
 
 // ── Constructor / Destructor ──────────────────────────────────────────────────
@@ -94,7 +96,7 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
 {
     std::filesystem::create_directories(db_path);
     lcheck(mdb_env_create(&impl_->env),              "mdb_env_create");
-    lcheck(mdb_env_set_maxdbs(impl_->env, 11),       "mdb_env_set_maxdbs");
+    lcheck(mdb_env_set_maxdbs(impl_->env, 16),       "mdb_env_set_maxdbs");
     lcheck(mdb_env_set_mapsize(impl_->env, 1u<<30),  "mdb_env_set_mapsize");
     lcheck(mdb_env_open(impl_->env, db_path.c_str(), 0, 0600), "mdb_env_open");
 
@@ -109,7 +111,9 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "revocation_shelf", MDB_CREATE, &impl_->dbi_rev)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "keypaths",    MDB_CREATE, &impl_->dbi_kpath)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "arrivals",    MDB_CREATE, &impl_->dbi_arr))   != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "forks",       MDB_CREATE, &impl_->dbi_fork))  != MDB_SUCCESS) {
+        (rc = mdb_dbi_open(txn, "forks",       MDB_CREATE, &impl_->dbi_fork))  != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "branch_rival", MDB_CREATE, &impl_->dbi_frk_br)) != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "keypath_order", MDB_CREATE, &impl_->dbi_kp_ord)) != MDB_SUCCESS) {
         mdb_txn_abort(txn);
         throw StorageError(std::string("mdb_dbi_open: ") + mdb_strerror(rc));
     }
@@ -122,7 +126,50 @@ AggregatorStorage::~AggregatorStorage() {
 
 // ── add_block ─────────────────────────────────────────────────────────────────
 
+namespace {
+
+// branch_rival key: chain(32) ‖ node(4, BE).
+std::array<uint8_t, 36> branch_key(const UserId& chain, NodeIndex node) noexcept {
+    std::array<uint8_t, 36> k{};
+    std::memcpy(k.data(), chain.bytes.data(), 32);
+    be32(k.data() + 32, node);
+    return k;
+}
+
+void put_arrival(MDB_txn* txn, MDB_dbi dbi, MDB_val* key) {
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    std::array<uint8_t, 8> le{};
+    for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>(static_cast<uint64_t>(now) >> (8 * i));
+    MDB_val av{le.size(), le.data()};
+    const int rc = mdb_put(txn, dbi, key, &av, MDB_NOOVERWRITE);
+    if (rc != MDB_SUCCESS && rc != MDB_KEYEXIST) { mdb_txn_abort(txn); lcheck(rc, "put arrival"); }
+}
+
+} // namespace
+
 bool AggregatorStorage::add_block(const Block& block) {
+    const Placed p = place_block(block);
+    return p == Placed::in_place || p == Placed::rival;
+}
+
+std::optional<Hash> AggregatorStorage::rival_of(const UserId& chain, NodeIndex node) const {
+    auto    bk = branch_key(chain, node);
+    MDB_val mk{bk.size(), bk.data()}, mv{};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "rival_of: begin");
+    const int rc = mdb_get(txn, impl_->dbi_frk_br, &mk, &mv);
+    std::optional<Hash> out;
+    if (rc == MDB_SUCCESS && mv.mv_size == 32) {
+        Hash h;
+        std::memcpy(h.bytes.data(), mv.mv_data, 32);
+        out = h;
+    }
+    mdb_txn_abort(txn);
+    if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) lcheck(rc, "rival_of");
+    return out;
+}
+
+AggregatorStorage::Placed AggregatorStorage::place_block(const Block& block) {
     Hash block_hash   = Crypto::hash_block(block);
     Hash payload_hash = Crypto::hash(block.payload.data(), block.payload.size());
 
@@ -140,31 +187,37 @@ bool AggregatorStorage::add_block(const Block& block) {
     {
         MDB_val mv{};
         int rc = mdb_get(txn, impl_->dbi_hash, &mk_bh, &mv);
-        if (rc == MDB_SUCCESS) { mdb_txn_abort(txn); return false; } // already known
+        if (rc == MDB_SUCCESS) { mdb_txn_abort(txn); return Placed::duplicate; } // already known
         if (rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "add_block: hash check"); }
     }
 
     // Write block. A different block at a taken address is a fork of the
     // branch — evidence of a stolen key (blockchain.md §6.7 rule 13): the first stays in
-    // place, the rival is kept aside by its hash, out of the indexes.
+    // place, the rival is kept aside by its hash, out of the indexes. One rival
+    // per branch (sync.md §10.11.2): the fork is proven by it, and a branch
+    // forked already takes no third block here.
     {
         MDB_val mv{cbor.size(), cbor.data()};
         int rc = mdb_put(txn, impl_->dbi_blk, &mk_bk, &mv, MDB_NOOVERWRITE);
         if (rc == MDB_KEYEXIST) {
+            MDB_val known{};
+            rc = mdb_get(txn, impl_->dbi_fork, &mk_bh, &known);
+            if (rc == MDB_SUCCESS) { mdb_txn_abort(txn); return Placed::duplicate; } // the rival itself
+            if (rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "add_block: fork check"); }
+            auto    brk = branch_key(block.address.user_id, block.address.node_index);
+            MDB_val mk_br{brk.size(), brk.data()}, other{};
+            rc = mdb_get(txn, impl_->dbi_frk_br, &mk_br, &other);
+            if (rc == MDB_SUCCESS) { mdb_txn_abort(txn); return Placed::branch_forked; }
+            if (rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "add_block: branch rival"); }
             MDB_val fv{cbor.size(), cbor.data()};
             rc = mdb_put(txn, impl_->dbi_fork, &mk_bh, &fv, MDB_NOOVERWRITE);
-            if (rc == MDB_KEYEXIST) { mdb_txn_abort(txn); return false; } // known rival
             if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "add_block: put fork"); }
-            const auto now = static_cast<int64_t>(std::time(nullptr));
-            std::array<uint8_t, 8> le{};
-            for (int i = 0; i < 8; ++i)
-                le[i] = static_cast<uint8_t>(static_cast<uint64_t>(now) >> (8 * i));
-            MDB_val av{le.size(), le.data()};
-            rc = mdb_put(txn, impl_->dbi_arr, &mk_bh, &av, MDB_NOOVERWRITE);
-            if (rc != MDB_SUCCESS && rc != MDB_KEYEXIST)
-                { mdb_txn_abort(txn); lcheck(rc, "add_block: put fork arrival"); }
+            MDB_val rv{block_hash.bytes.size(), block_hash.bytes.data()};
+            rc = mdb_put(txn, impl_->dbi_frk_br, &mk_br, &rv, 0);
+            if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "add_block: put branch rival"); }
+            put_arrival(txn, impl_->dbi_arr, &mk_bh);
             lcheck(mdb_txn_commit(txn), "add_block: fork commit");
-            return true;
+            return Placed::rival;
         }
         if (rc != MDB_SUCCESS)
             { mdb_txn_abort(txn); lcheck(rc, "add_block: put block"); }
@@ -206,7 +259,7 @@ bool AggregatorStorage::add_block(const Block& block) {
     }
 
     lcheck(mdb_txn_commit(txn), "add_block: commit");
-    return true;
+    return Placed::in_place;
 }
 
 // ── Queries ───────────────────────────────────────────────────────────────────
@@ -315,7 +368,75 @@ bool AggregatorStorage::swap_fork(const Hash& rival_hash) {
     };
     reindex(kept, false);
     reindex(rival, true);
+    auto    brk = branch_key(rival.address.user_id, rival.address.node_index);
+    MDB_val mk_br{brk.size(), brk.data()};
+    put(impl_->dbi_frk_br, &mk_br, kept_hash.bytes.data(), kept_hash.bytes.size(), 0);
     lcheck(mdb_txn_commit(txn), "swap_fork: commit");
+    instance_id_ = fresh_instance_id();
+    return true;
+}
+
+bool AggregatorStorage::take_place(const Block& block) {
+    const Hash b_hash = Crypto::hash_block(block);
+    MDB_val    mk_b{b_hash.bytes.size(), const_cast<uint8_t*>(b_hash.bytes.data())};
+    {
+        MDB_txn* rtxn;
+        lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &rtxn), "take_place: look");
+        MDB_val    v{};
+        const bool aside = mdb_get(rtxn, impl_->dbi_fork, &mk_b, &v) == MDB_SUCCESS;
+        mdb_txn_abort(rtxn);
+        if (aside) return swap_fork(b_hash);                  // the rival itself: a swap
+    }
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "take_place: begin");
+    const auto fail = [&]() { mdb_txn_abort(txn); return false; };
+    MDB_val    v{};
+    if (mdb_get(txn, impl_->dbi_hash, &mk_b, &v) == MDB_SUCCESS) return fail();   // in place already
+    auto    bk = block_key(block.address);
+    MDB_val mk_bk{bk.size(), bk.data()}, kv{};
+    if (mdb_get(txn, impl_->dbi_blk, &mk_bk, &kv) != MDB_SUCCESS) return fail();   // nothing to take from
+    const std::vector<uint8_t> kept_cbor(static_cast<const uint8_t*>(kv.mv_data),
+                                         static_cast<const uint8_t*>(kv.mv_data) + kv.mv_size);
+    const Block kept      = Serializer::decode_block(kept_cbor.data(), kept_cbor.size());
+    Hash        kept_hash = Crypto::hash_block(kept);
+    MDB_val     mk_k{kept_hash.bytes.size(), kept_hash.bytes.data()};
+    const auto  put = [&](MDB_dbi dbi, MDB_val* k, const void* data, std::size_t n, unsigned fl) {
+        MDB_val val{n, const_cast<void*>(data)};
+        const int rc = mdb_put(txn, dbi, k, &val, fl);
+        if (rc != MDB_SUCCESS && rc != MDB_KEYEXIST) { mdb_txn_abort(txn); lcheck(rc, "take_place: put"); }
+    };
+    // The rival lying aside before goes: one per branch.
+    auto    brk = branch_key(block.address.user_id, block.address.node_index);
+    MDB_val mk_br{brk.size(), brk.data()}, old{};
+    if (mdb_get(txn, impl_->dbi_frk_br, &mk_br, &old) == MDB_SUCCESS && old.mv_size == 32) {
+        std::array<uint8_t, 32> gone{};
+        std::memcpy(gone.data(), old.mv_data, 32);
+        MDB_val mk_g{gone.size(), gone.data()};
+        mdb_del(txn, impl_->dbi_fork, &mk_g, nullptr);
+    }
+    const auto cbor = Serializer::encode(block);
+    put(impl_->dbi_blk, &mk_bk, cbor.data(), cbor.size(), 0);
+    put(impl_->dbi_fork, &mk_k, kept_cbor.data(), kept_cbor.size(), MDB_NOOVERWRITE);
+    put(impl_->dbi_frk_br, &mk_br, kept_hash.bytes.data(), kept_hash.bytes.size(), 0);
+    put(impl_->dbi_hash, &mk_b, bk.data(), bk.size(), 0);
+    mdb_del(txn, impl_->dbi_hash, &mk_k, nullptr);
+    // The payload index: this address now holds the new block's payload.
+    const auto reindex = [&](const Block& b, bool add) {
+        Hash ph = Crypto::hash(b.payload.data(), b.payload.size());
+        MDB_val mk{ph.bytes.size(), ph.bytes.data()}, mv{};
+        std::vector<BlockAddress> ws;
+        if (mdb_get(txn, impl_->dbi_idea, &mk, &mv) == MDB_SUCCESS)
+            ws = decode_witnesses(static_cast<const uint8_t*>(mv.mv_data), mv.mv_size);
+        ws.erase(std::remove(ws.begin(), ws.end(), b.address), ws.end());
+        if (add) ws.push_back(b.address);
+        if (ws.empty()) { mdb_del(txn, impl_->dbi_idea, &mk, nullptr); return; }
+        const auto enc = encode_witnesses(ws);
+        put(impl_->dbi_idea, &mk, enc.data(), enc.size(), 0);
+    };
+    reindex(kept, false);
+    reindex(block, true);
+    put_arrival(txn, impl_->dbi_arr, &mk_b);
+    lcheck(mdb_txn_commit(txn), "take_place: commit");
     instance_id_ = fresh_instance_id();
     return true;
 }
@@ -720,8 +841,46 @@ bool AggregatorStorage::put_keypath_bytes(const PublicKey& key,
     int rc = mdb_put(txn, impl_->dbi_kpath, &mk, &mv, MDB_NOOVERWRITE);
     if (rc == MDB_KEYEXIST) { mdb_txn_abort(txn); return false; }
     if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "put_keypath"); }
+    // The order it came in (sync.md §10.11.3).
+    uint8_t  counter = 0x00;
+    MDB_val  ck{1, &counter}, cv{};
+    uint64_t seq = 0;
+    rc = mdb_get(txn, impl_->dbi_kp_ord, &ck, &cv);
+    if (rc == MDB_SUCCESS && cv.mv_size == 8)
+        for (int i = 0; i < 8; ++i) seq = (seq << 8) | static_cast<const uint8_t*>(cv.mv_data)[i];
+    ++seq;
+    std::array<uint8_t, 8> be{};
+    for (int i = 0; i < 8; ++i) be[i] = static_cast<uint8_t>(seq >> (8 * (7 - i)));
+    MDB_val sv{be.size(), be.data()};
+    rc = mdb_put(txn, impl_->dbi_kp_ord, &mk, &sv, 0);
+    if (rc == MDB_SUCCESS) rc = mdb_put(txn, impl_->dbi_kp_ord, &ck, &sv, 0);
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "put_keypath: order"); }
     lcheck(mdb_txn_commit(txn), "put_keypath: commit");
     return true;
+}
+
+std::vector<std::vector<uint8_t>> AggregatorStorage::all_keypath_bytes() const {
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> all;   // older bases: no order — 0
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "all_keypaths: begin");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, impl_->dbi_kpath, &cur) != MDB_SUCCESS) { mdb_txn_abort(txn); return {}; }
+    MDB_val mk{}, mv{};
+    while (mdb_cursor_get(cur, &mk, &mv, MDB_NEXT) == MDB_SUCCESS) {
+        uint64_t seq = 0;
+        MDB_val  sv{};
+        if (mdb_get(txn, impl_->dbi_kp_ord, &mk, &sv) == MDB_SUCCESS && sv.mv_size == 8)
+            for (int i = 0; i < 8; ++i) seq = (seq << 8) | static_cast<const uint8_t*>(sv.mv_data)[i];
+        all.emplace_back(seq, std::vector<uint8_t>(static_cast<const uint8_t*>(mv.mv_data),
+                                                   static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size));
+    }
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    std::stable_sort(all.begin(), all.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::vector<uint8_t>> out;
+    for (auto& [seq, bytes] : all) { (void)seq; out.push_back(std::move(bytes)); }
+    return out;
 }
 
 std::vector<std::vector<uint8_t>>

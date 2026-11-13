@@ -48,9 +48,26 @@ public:
     AggregatorStorage(const AggregatorStorage&) = delete;
     AggregatorStorage& operator=(const AggregatorStorage&) = delete;
 
-    // Add a block. Returns true if new, false if already present.
+    // Where a block lands (blockchain.md §6.7 rule 13, sync.md §10.11.2): at its
+    // address; or, the address taken by another block, aside as the branch's
+    // rival — one per branch: the fork is proven by the first, and a third
+    // block of a forked branch is not taken here (branch_forked).
     // Throws: StorageError on LMDB failure.
+    enum class Placed { in_place, rival, duplicate, branch_forked };
+    Placed place_block(const Block& block);
+
+    // place_block: true when the block was stored, in place or as the rival.
     bool add_block(const Block& block);
+
+    // The rival lying aside in a branch, if one does.
+    std::optional<Hash> rival_of(const UserId& chain, NodeIndex node) const;
+
+    // `block` takes its address from the block standing there, which goes
+    // aside as the branch's rival; the rival lying aside before is dropped
+    // (sync.md §10.11.2). The caller found `block` the owner's and the one in
+    // place not (blockchain.md §6.7 rules 9, 12). A block that is the rival
+    // itself is swapped (swap_fork). False — the address is free, or holds it.
+    bool take_place(const Block& block);
 
     bool has_block_hash(const Hash& block_hash) const noexcept;
     bool has_block(const BlockAddress& address) const noexcept;
@@ -136,10 +153,14 @@ public:
     // them without looking inside: whether a path really leads from a chain's
     // root to this key is decided by the reader (KeyPathCert::verify), so a
     // forged claim costs the warehouse nothing and buys its author nothing.
+    // The order paths came in is kept: of two births at one place of the tree
+    // the first stands until an ancestor names the parent's line
+    // (sync.md §10.11.3) — the same after a restart.
     // Throws: StorageError.
     bool put_keypath_bytes(const PublicKey& key, const std::vector<uint8_t>& bytes);
     std::vector<std::vector<uint8_t>> get_keypath_bytes(const PublicKey& key) const;
     std::vector<PublicKey> all_keypath_keys() const;
+    std::vector<std::vector<uint8_t>> all_keypath_bytes() const;   // every path, in arrival order
 
     // When a block first came here (blockchain.md §9.4): it existed by then,
     // whatever time it claims. Recorded by add_block; nullopt for blocks stored

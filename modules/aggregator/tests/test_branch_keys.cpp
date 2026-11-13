@@ -42,19 +42,44 @@ struct Chain {
         dir = std::filesystem::temp_directory_path() / ("bc_branch_keys_" + name);
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
-        storage   = std::make_unique<LmdbStorage>(dir / "db");
-        validator = std::make_unique<Validator>(*storage);
-        bc        = std::make_unique<Blockchain>(*storage, *validator);
+        open();
         for (NodeIndex idx : path_indices(kLeaf)) keys[idx] = Crypto::generate_keypair();
         uid = keys.at(0).pub;
         bc->create_identity(keys.at(0));
         bc->ensure_path(uid, kLeaf, [&](NodeIndex idx) { return keys.at(idx); });
     }
+    // A copy with the same keys over a copy of the base: what a thief walks away with.
+    Chain(Chain& of, const std::string& name)
+        : dir(std::filesystem::temp_directory_path() / ("bc_branch_keys_" + name)),
+          keys(of.keys), uid(of.uid), now(of.now) {
+        std::filesystem::remove_all(dir);
+        of.close();
+        std::filesystem::copy(of.dir, dir, std::filesystem::copy_options::recursive);
+        of.open();
+        open();
+    }
     ~Chain() {
+        close();
+        std::filesystem::remove_all(dir);
+    }
+    void open() {
+        storage   = std::make_unique<LmdbStorage>(dir / "db");
+        validator = std::make_unique<Validator>(*storage);
+        bc        = std::make_unique<Blockchain>(*storage, *validator);
+    }
+    void close() {
         bc.reset();
         validator.reset();
         storage.reset();
-        std::filesystem::remove_all(dir);
+    }
+    // A birth at `child` with `kc`; the parent signs with `parent_key`, if given.
+    KeyPath give_birth(NodeIndex child, const KeyPair& kc,
+                       const std::optional<KeyPair>& parent_key = std::nullopt) {
+        const NodeIndex parent = (child - 1) / 2;
+        bc->ensure_path(uid, child, [&](NodeIndex i) {
+            return i == child ? kc : (i == parent && parent_key) ? *parent_key : keys.at(i);
+        }, ++now);
+        return KeyPathCert::build(*storage, uid, child);
     }
 
     Block write(const KeyPair& kp) {
@@ -85,6 +110,12 @@ struct Chain {
                      kp);
     }
 };
+
+// Whether two paths end at the same birth.
+bool same_birth(const KeyPath& a, const KeyPath& b) {
+    if (a.births.empty() || b.births.empty()) return a.births.empty() && b.births.empty();
+    return Crypto::hash_block(a.births.back()) == Crypto::hash_block(b.births.back());
+}
 
 // The block signed again by `kp`.
 Block resigned(Block b, const KeyPair& kp) {
@@ -376,6 +407,197 @@ TEST(BranchKeys, ASwapPutsTheOwnersRivalInPlace) {
         EXPECT_EQ(forks[0].rival, Crypto::hash_block(thief));
         EXPECT_EQ(storage.get_block_by_hash(Crypto::hash_block(thief))->payload, thief.payload);
         EXPECT_FALSE(storage.swap_fork(Crypto::hash_block(owner)));   // уже на месте
+    }
+    std::filesystem::remove_all(db);
+}
+
+// Один соперник на ветку (sync.md §10.11.2): развилка доказана первым, третий
+// блок той же ветки — на любом номере — не берётся.
+TEST(BranchKeys, ABranchKeepsOneRival) {
+    Chain      a("one_rival");
+    const auto db = std::filesystem::temp_directory_path() / "bc_branch_keys_one_rival_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        const KeyPair&    kp = a.keys.at(kLeaf);
+        const Block       b0 = a.write(kp);
+        const Block       b1 = a.write(kp);
+        Block r0 = b0, r0b = b0, r1 = b1;                     // вор: другие блоки на тех же номерах
+        r0.payload  = {0x81, 0x01};
+        r0b.payload = {0x81, 0x02};
+        r1.payload  = {0x81, 0x03};
+        r0 = resigned(r0, kp), r0b = resigned(r0b, kp), r1 = resigned(r1, kp);
+        using P = AggregatorStorage::Placed;
+        EXPECT_EQ(storage.place_block(b0), P::in_place);
+        EXPECT_EQ(storage.place_block(b1), P::in_place);
+        EXPECT_EQ(storage.place_block(r0), P::rival);
+        EXPECT_EQ(storage.place_block(r0), P::duplicate);
+        EXPECT_EQ(storage.place_block(r0b), P::branch_forked);   // тот же номер
+        EXPECT_EQ(storage.place_block(r1), P::branch_forked);    // другой номер той же ветки
+        ASSERT_EQ(storage.forks(a.uid).size(), 1u);
+        EXPECT_EQ(storage.rival_of(a.uid, kLeaf), std::optional<Hash>(Crypto::hash_block(r0)));
+        EXPECT_FALSE(storage.get_block_by_hash(Crypto::hash_block(r0b)).has_value());
+        EXPECT_FALSE(storage.get_block_by_hash(Crypto::hash_block(r1)).has_value());
+    }
+    std::filesystem::remove_all(db);
+}
+
+// Вор пришёл первым и положил ещё и соперника. Блок хозяина — третий: отказ 409.
+// Предок назвал линию — блок хозяина на ней встаёт на место, вытесненный блок вора
+// ложится в сторону уликой, прежний соперник убран (sync.md §10.11.2).
+TEST(BranchKeys, TheOwnersBlockOnTheNamedLineTakesItsPlace) {
+    Chain      a("take_place");
+    const auto db = std::filesystem::temp_directory_path() / "bc_branch_keys_take_place_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        Live              agg(storage, 18974);
+        const KeyPath path = a.path();
+        ASSERT_EQ(agg.status(agg.cli.Post("/keypaths/" + hex(KeyPathCert::signer_key(path).bytes),
+                                          cbor(path), "application/cbor")),
+                  200);
+        const KeyPair& kp = a.keys.at(kLeaf);
+        const Block    b2 = a.write(kp);
+        const Block    b3 = a.write(kp);                      // хозяин пишет у себя
+        Block x3 = b3, x3b = b3;                              // вор: на номер b3 — первым
+        x3.payload  = {0x81, 0x01};
+        x3b.payload = {0x81, 0x02};
+        x3 = resigned(x3, kp), x3b = resigned(x3b, kp);
+        const auto post = [&](const Block& b) { return agg.cli.Post("/blocks", cbor(b), "application/cbor"); };
+        ASSERT_EQ(agg.status(post(b2)), 200);
+        ASSERT_EQ(agg.status(post(x3)), 200);
+        auto res = post(x3b);
+        ASSERT_TRUE(res && res->status == 200);
+        EXPECT_NE(res->body.find("\"in_place\":false"), std::string::npos);
+        res = post(b3);
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 409);
+        EXPECT_NE(res->body.find("branch forked"), std::string::npos);
+
+        const NodeIndex parent = (kLeaf - 1) / 2;
+        const Block line = a.bc->revoke_node(a.uid, kLeaf, std::nullopt, parent, a.keys.at(parent),
+                                             ++a.now, Crypto::hash_block(b3));
+        const auto cert = Serializer::encode(RevocationCert::build(*a.storage, line.address));
+        ASSERT_EQ(agg.status(agg.cli.Post("/revocations/" + hex(a.uid.bytes),
+                                          std::string(cert.begin(), cert.end()), "application/cbor")),
+                  200);
+        res = post(b3);
+        ASSERT_TRUE(res && res->status == 200);
+        EXPECT_NE(res->body.find("\"in_place\":true"), std::string::npos);
+        EXPECT_EQ(Crypto::hash_block(*storage.get_block(b3.address)), Crypto::hash_block(b3));
+        const auto forks = storage.forks(a.uid);
+        ASSERT_EQ(forks.size(), 1u);
+        EXPECT_EQ(forks[0].rival, Crypto::hash_block(x3));   // улика — вытесненный
+        EXPECT_FALSE(storage.get_block_by_hash(Crypto::hash_block(x3b)).has_value());
+        EXPECT_EQ(agg.status(post(x3b)), 403);                // вне линии — на входе
+    }
+    std::filesystem::remove_all(db);
+}
+
+// Два рождения на одном месте дерева (sync.md §10.11.3): пока предок не назвал
+// линию родителя, стоит пришедшее первым; потом — то, что на линии. Блок второго
+// рождения до того получает «место занято», а не «чужая подпись». После
+// перезапуска — то же: пути читаются в порядке прихода, отзывы — до них.
+TEST(BranchKeys, OfTwoBirthsAtOnePlaceTheFirstStandsUntilTheParentsLineIsNamed) {
+    Chain           owner("place");
+    Chain           thief(owner, "place_thief");
+    const NodeIndex parent = (kLeaf - 1) / 2;
+    const NodeIndex grand  = (parent - 1) / 2;
+    const NodeIndex child  = kLeaf + 1;                    // второе место у родителя
+    const Hash      p_last = owner.bc->branch_tip_hash(owner.uid, parent);
+    const KeyPair   kt = Crypto::generate_keypair(), kd = Crypto::generate_keypair();
+    const KeyPair   p1 = Crypto::generate_keypair();
+    const KeyPath   tp = thief.give_birth(child, kt);      // вор: ключом родителя
+    const Block     t0 = thief.bc->append_data_block(thief.uid, child, {0x80}, kt, ++thief.now);
+    const Block cut = owner.bc->revoke_node(owner.uid, parent, p1.pub, grand, owner.keys.at(grand),
+                                            ++owner.now, p_last);
+    const Block k   = owner.bc->take_replacement(owner.uid, parent, p1, ++owner.now);
+    const KeyPath dp = owner.give_birth(child, kd, p1);    // хозяин: новым ключом родителя
+    const Block   d0 = owner.bc->append_data_block(owner.uid, child, {0x80}, kd, ++owner.now);
+    const auto    db = std::filesystem::temp_directory_path() / "bc_branch_keys_place_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        storage.add_block(k);
+        using V = BranchKeys::Verdict;
+        BranchKeys keys;
+        keys.learn_path(tp, &storage);
+        keys.learn_path(dp, &storage);
+        EXPECT_EQ(keys.check(t0, &storage), V::signed_by_branch);
+        EXPECT_EQ(keys.check(d0, &storage), V::place_taken);
+        EXPECT_TRUE(keys.stands(tp, &storage));
+        EXPECT_FALSE(keys.stands(dp, &storage));
+        keys.learn_revocation(RevocationCert::build(*owner.storage, cut.address));
+        EXPECT_EQ(keys.check(t0, &storage), V::revoked_key);
+        EXPECT_EQ(keys.check(d0, &storage), V::signed_by_branch);
+        EXPECT_TRUE(keys.stands(dp, &storage));
+        EXPECT_EQ(keys.whose(d0, storage), BranchKeys::Whose::owner);
+        EXPECT_EQ(keys.whose(t0, storage), BranchKeys::Whose::not_owner);
+        ASSERT_TRUE(keys.path(owner.uid, child, &storage).has_value());
+        EXPECT_TRUE(same_birth(*keys.path(owner.uid, child, &storage), dp));
+
+        // После перезапуска: сперва без слова предка, потом с ним.
+        storage.put_keypath_bytes(KeyPathCert::signer_key(tp), Serializer::encode(tp));
+        storage.put_keypath_bytes(KeyPathCert::signer_key(dp), Serializer::encode(dp));
+        BranchKeys before;
+        before.load(storage);
+        EXPECT_EQ(before.check(t0, &storage), V::signed_by_branch);
+        EXPECT_EQ(before.check(d0, &storage), V::place_taken);
+        const auto cert = RevocationCert::build(*owner.storage, cut.address);
+        storage.put_revocation(owner.uid, grand, Crypto::hash_block(cut), Serializer::encode(cert));
+        BranchKeys after;
+        after.load(storage);
+        EXPECT_EQ(after.check(t0, &storage), V::revoked_key);
+        EXPECT_EQ(after.check(d0, &storage), V::signed_by_branch);
+    }
+    std::filesystem::remove_all(db);
+}
+
+// Мест у одного узла — два. Вор успел положить два рождения, и путь хозяина до
+// слова предка не держится. После слова оба рождения вора отрезаны: блок хозяина
+// получает 428 — «дайте путь», и путь хозяина встаёт на место младшего из них.
+TEST(BranchKeys, AStandingBirthTakesThePlaceOfOneThatIsCut) {
+    Chain           owner("place_full");
+    Chain           thief1(owner, "place_full_t1");
+    Chain           thief2(owner, "place_full_t2");
+    const NodeIndex parent = (kLeaf - 1) / 2;
+    const NodeIndex grand  = (parent - 1) / 2;
+    const NodeIndex child  = kLeaf + 1;
+    const Hash      p_last = owner.bc->branch_tip_hash(owner.uid, parent);
+    const KeyPath   tp1 = thief1.give_birth(child, Crypto::generate_keypair());
+    const KeyPath   tp2 = thief2.give_birth(child, Crypto::generate_keypair());
+    const KeyPair   p1 = Crypto::generate_keypair(), kd = Crypto::generate_keypair();
+    const Block cut = owner.bc->revoke_node(owner.uid, parent, p1.pub, grand, owner.keys.at(grand),
+                                            ++owner.now, p_last);
+    const Block   k  = owner.bc->take_replacement(owner.uid, parent, p1, ++owner.now);
+    const KeyPath dp = owner.give_birth(child, kd, p1);
+    const Block   d0 = owner.bc->append_data_block(owner.uid, child, {0x80}, kd, ++owner.now);
+    const auto    db = std::filesystem::temp_directory_path() / "bc_branch_keys_place_full_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        storage.add_block(k);
+        using V = BranchKeys::Verdict;
+        BranchKeys keys;
+        keys.learn_path(tp1, &storage);
+        keys.learn_path(tp2, &storage);
+        keys.learn_path(dp, &storage);                       // третьему места нет
+        EXPECT_EQ(keys.check(d0, &storage), V::foreign_signature);
+        keys.learn_revocation(RevocationCert::build(*owner.storage, cut.address));
+        EXPECT_EQ(keys.check(d0, &storage), V::unknown_branch);   // дайте путь
+        keys.learn_path(dp, &storage);
+        EXPECT_TRUE(keys.stands(dp, &storage));
+        EXPECT_EQ(keys.check(d0, &storage), V::signed_by_branch);
+        EXPECT_FALSE(keys.stands(tp2, &storage));
+
+        // После перезапуска: отзывы читаются раньше путей, и путь хозяина встаёт сразу.
+        for (const KeyPath* kp : {&tp1, &tp2, &dp})
+            storage.put_keypath_bytes(KeyPathCert::signer_key(*kp), Serializer::encode(*kp));
+        const auto cert = RevocationCert::build(*owner.storage, cut.address);
+        storage.put_revocation(owner.uid, grand, Crypto::hash_block(cut), Serializer::encode(cert));
+        BranchKeys again;
+        again.load(storage);
+        EXPECT_EQ(again.check(d0, &storage), V::signed_by_branch);
     }
     std::filesystem::remove_all(db);
 }

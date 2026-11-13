@@ -51,6 +51,9 @@ public:
         before_birth,       // the branch's first block is dated before the node's birth
         no_replacement_block,  // a replacement key's block before (or instead of) its
                                // replacement block right after the line (blockchain.md §6.7 rule 9)
+        place_taken,        // signed by a birth that came second to this place of the
+                            // tree: the first stands until an ancestor names the
+                            // parent's line (sync.md §10.11.3)
     };
 
     // Everything the storage already holds: key paths, key changes, revocations —
@@ -58,8 +61,19 @@ public:
     void load(const AggregatorStorage& storage, const std::set<UserId>* only = nullptr);
 
     // A key path, checked on the spot (KeyPathCert::verify). Returns the chain.
+    // A path of another birth at a known place of the tree is kept beside the
+    // first (sync.md §10.11.3), up to kPlaceAlternatives; beyond them it takes
+    // the place of the newest one whose birth does not stand — only if its own
+    // does. Which of them is in force: standing(). `storage` — where the
+    // parent's line is walked.
     // Throws: SignatureError, ChainIntegrityError — a path that does not check.
-    UserId learn_path(const KeyPath& kp);
+    UserId learn_path(const KeyPath& kp, const AggregatorStorage* storage = nullptr);
+
+    // Whether `kp` is the path in force at its place: its birth is the one
+    // that stands. False for a path not kept, or kept beside another.
+    bool stands(const KeyPath& kp, const AggregatorStorage* storage = nullptr) const;
+
+    static constexpr std::size_t kPlaceAlternatives = 2;   // births kept per place
 
     // A key change of a known branch (blockchain.md §6.6): taken when it is the
     // next one, signed by the key its line signs with now — the branch's own
@@ -80,8 +94,10 @@ public:
     Verdict check(const Block& b, const AggregatorStorage* storage = nullptr) const;
 
     // The branch's path with every key change known — what a reader checks the
-    // branch's blocks by; nullopt when no path has come.
-    std::optional<KeyPath> path(const UserId& chain, NodeIndex node) const;
+    // branch's blocks by: the one in force at its place, or the first if none
+    // stands; nullopt when no path has come.
+    std::optional<KeyPath> path(const UserId& chain, NodeIndex node,
+                                const AggregatorStorage* storage = nullptr) const;
 
     // Whose a block is — for the views (blockchain.md §6.7 rules 5, 9, 10, 12): the owner's
     // (a key of an epoch not revoked, or on the owner's line named for it), not
@@ -165,6 +181,12 @@ private:
     // a revocation of the parent cuts it like any other (blockchain.md §11.2).
     bool born(const KeyPath& path, const AggregatorStorage* storage, int depth) const;
 
+    // The path in force at a place: the first, in the order they came, whose
+    // births all stand — until an ancestor names the parent's line, the first
+    // that came (sync.md §10.11.3). Null when every birth there is cut.
+    const Branch* standing(const std::vector<Branch>& place, const AggregatorStorage* storage,
+                           int depth) const;
+
     // whose(), under mu_: `own` — the branch's own line when its path has not
     // come (an author known only from a certificate).
     Whose whose_locked(const Block& b, const std::vector<PublicKey>* own,
@@ -176,8 +198,8 @@ private:
     std::vector<Record> counting(const UserId& chain, const Revocation& rev,
                                  const AggregatorStorage* storage, int depth) const;
 
-    mutable std::mutex         mu_;
-    std::map<Key, Branch>      branches_;
+    mutable std::mutex                   mu_;
+    std::map<Key, std::vector<Branch>>   branches_;   // each place: its paths, in the order they came
     std::map<Key, Revocation>  revocations_;   // may come before the path
 };
 

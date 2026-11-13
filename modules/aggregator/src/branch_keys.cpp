@@ -136,27 +136,56 @@ bool BranchKeys::admits(const std::vector<Record>& records, const std::vector<Pu
     return line.has_value() && on_line(storage, b, *line);
 }
 
-UserId BranchKeys::learn_path(const KeyPath& kp) {
+UserId BranchKeys::learn_path(const KeyPath& kp, const AggregatorStorage* storage) {
     const UserId chain = KeyPathCert::verify(kp);   // throws on a path that does not check
     const Key    k{chain, KeyPathCert::node(kp)};
     std::lock_guard<std::mutex> lock(mu_);
-    auto [it, fresh] = branches_.try_emplace(k);
-    auto& known = it->second;
-    if (!fresh) {
-        // Another node at the same place is a fork of the tree (blockchain.md
-        // §9.6), and a line of key changes that parts from the known one is a
-        // fork of the branch — the same rank either way: the first stays, and an
-        // ancestor's revocation decides. A path replaces the known one only by
-        // carrying it further.
-        if (!same_node(kp, known.path)) return chain;
+    auto& place = branches_[k];
+    for (Branch& known : place) {
+        if (!same_node(kp, known.path)) continue;
+        // The same birth: a line of key changes that parts from the known one
+        // is a fork of the branch — the first stays, and an ancestor's
+        // revocation decides. A path replaces the known one only by carrying
+        // it further.
         const auto mine = node_changes(kp), theirs = node_changes(known.path);
         if (mine.size() <= theirs.size()) return chain;
         for (std::size_t i = 0; i < theirs.size(); ++i)
             if (Crypto::hash_block(*mine[i]) != Crypto::hash_block(*theirs[i])) return chain;
+        known.path = kp;
+        known.own  = own_line(kp);
+        return chain;
     }
-    known.path = kp;
-    known.own  = own_line(kp);
+    // Another birth at the same place is a fork of the tree (blockchain.md
+    // §9.6): kept beside the first, which stands until an ancestor names the
+    // parent's line (sync.md §10.11.3).
+    if (place.size() < kPlaceAlternatives) {
+        place.push_back({kp, own_line(kp)});
+        return chain;
+    }
+    // Full: a birth that stands takes the place of the newest that does not.
+    if (!born(kp, storage, 0)) return chain;
+    for (auto it = place.rbegin(); it != place.rend(); ++it)
+        if (!born(it->path, storage, 0)) {
+            *it = Branch{kp, own_line(kp)};
+            return chain;
+        }
     return chain;
+}
+
+bool BranchKeys::stands(const KeyPath& kp, const AggregatorStorage* storage) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = branches_.find({kp.root.structural_pubkey, KeyPathCert::node(kp)});
+    if (it == branches_.end()) return false;
+    const Branch* st = standing(it->second, storage, 0);
+    return st && same_node(kp, st->path);
+}
+
+const BranchKeys::Branch* BranchKeys::standing(const std::vector<Branch>& place,
+                                               const AggregatorStorage* storage,
+                                               int depth) const {
+    for (const Branch& br : place)
+        if (born(br.path, storage, depth)) return &br;
+    return nullptr;
 }
 
 void BranchKeys::learn_rotation(const Block& b) {
@@ -174,15 +203,17 @@ void BranchKeys::learn_rotation(const Block& b) {
             }
     const auto it = branches_.find(k);
     if (it == branches_.end()) return;
-    auto& br = it->second;
-    const auto changes = node_changes(br.path);
-    if (!changes.empty() && b.address.block_index <= changes.back()->address.block_index)
-        return;                                              // known already, or out of turn
-    if (!changes.empty() && changes.back()->type != BlockType::KEY_ROTATION)
-        return;                                              // past a replacement: its line is the revocation's
-    if (!signed_by(b, br.own.back())) return;
-    br.path.changes.push_back(b);
-    br.own.push_back(next);
+    for (Branch& br : it->second) {                           // the birth whose key signed it
+        const auto changes = node_changes(br.path);
+        if (!changes.empty() && b.address.block_index <= changes.back()->address.block_index)
+            continue;                                        // known already, or out of turn
+        if (!changes.empty() && changes.back()->type != BlockType::KEY_ROTATION)
+            continue;                                        // past a replacement: its line is the revocation's
+        if (!signed_by(b, br.own.back())) continue;
+        br.path.changes.push_back(b);
+        br.own.push_back(next);
+        return;
+    }
 }
 
 void BranchKeys::learn_revocation(const RevocationCertificate& cert) {
@@ -221,6 +252,7 @@ BranchKeys::Verdict BranchKeys::check(const Block& b, const AggregatorStorage* s
     std::vector<std::vector<PublicKey>> epochs;   // the own line, then each replacement line
     std::vector<bool>                   replaced; // whether the epoch is a replacement line
     std::vector<Record>                 records;  // only those that count (rule 10)
+    bool unheard = false;   // every birth at this place is cut, and no known one gave the key
     {
         std::lock_guard<std::mutex> lock(mu_);
         const Key  k{b.address.user_id, b.address.node_index};
@@ -228,13 +260,30 @@ BranchKeys::Verdict BranchKeys::check(const Block& b, const AggregatorStorage* s
         const auto rev = revocations_.find(k);
         if (br == branches_.end() && rev == revocations_.end()) return Verdict::unknown_branch;
         if (br != branches_.end()) {
-            const auto& births = br->second.path.births;
-            if (b.address.block_index == 0 && !births.empty() &&
-                b.timestamp_claimed < births.back().timestamp_claimed)
-                return Verdict::before_birth;
-            if (!born(br->second.path, storage, 0)) return Verdict::revoked_key;
-            epochs.push_back(br->second.own);
-            replaced.push_back(false);
+            const Branch* st = standing(br->second, storage, 0);
+            // Which birth of this place gave the key that signed it.
+            const Branch* signer = nullptr;
+            for (const Branch& alt : br->second)
+                if (std::any_of(alt.own.begin(), alt.own.end(),
+                                [&](const PublicKey& key) { return signed_by(b, key); })) {
+                    signer = &alt;
+                    break;
+                }
+            if (signer && signer != st)                      // a birth beside the one in force
+                return born(signer->path, storage, 0) ? Verdict::place_taken : Verdict::revoked_key;
+            if (!st) {
+                // Every birth here is cut. A key of none of them may be of a
+                // birth not heard of yet, which may stand: its path first.
+                if (signer) return Verdict::revoked_key;
+                unheard = true;
+            } else {
+                const auto& births = st->path.births;
+                if (b.address.block_index == 0 && !births.empty() &&
+                    b.timestamp_claimed < births.back().timestamp_claimed)
+                    return Verdict::before_birth;
+                epochs.push_back(st->own);
+                replaced.push_back(false);
+            }
         }
         if (rev != revocations_.end()) {
             records = counting(k.first, rev->second, storage, 0);
@@ -262,7 +311,8 @@ BranchKeys::Verdict BranchKeys::check(const Block& b, const AggregatorStorage* s
                 revoked = true;
             }
     if (waiting) return Verdict::no_replacement_block;
-    return revoked ? Verdict::revoked_key : Verdict::foreign_signature;
+    if (revoked) return Verdict::revoked_key;
+    return unheard ? Verdict::unknown_branch : Verdict::foreign_signature;
 }
 
 std::vector<BranchKeys::Record> BranchKeys::counting(const UserId& chain, const Revocation& rev,
@@ -315,14 +365,15 @@ BranchKeys::Whose BranchKeys::whose_locked(const Block& b, const std::vector<Pub
     const auto rev = revocations_.find(k);
     if (br == branches_.end() && rev == revocations_.end() && !own) return Whose::unknown;
     // `own` marks a check of a birth or a record: the path is being walked already.
-    if (!own && br != branches_.end() && !born(br->second.path, storage, depth)) return Whose::not_owner;
+    const Branch* st = br != branches_.end() ? standing(br->second, storage, depth) : nullptr;
+    if (!own && br != branches_.end() && !st) return Whose::not_owner;
     std::vector<Record> records;
     if (rev != revocations_.end()) records = counting(k.first, rev->second, storage, depth);
     // The epochs: the own line, then each replacement a counting record named.
     std::vector<const std::vector<PublicKey>*> epochs;
     std::size_t                                own_lines = 0;
-    if (br != branches_.end())  epochs.push_back(&br->second.own);
-    else if (own)               epochs.push_back(own);
+    if (st)       epochs.push_back(&st->own);
+    else if (own) epochs.push_back(own);
     own_lines = epochs.size();
     if (rev != revocations_.end())
         for (const auto& line : rev->second.lines)
@@ -390,22 +441,19 @@ void BranchKeys::forget_revocation(const RevocationCertificate& cert) {
     if (records.empty()) revocations_.erase(it);
 }
 
-std::optional<KeyPath> BranchKeys::path(const UserId& chain, NodeIndex node) const {
+std::optional<KeyPath> BranchKeys::path(const UserId& chain, NodeIndex node,
+                                        const AggregatorStorage* storage) const {
     std::lock_guard<std::mutex> lock(mu_);
     const auto it = branches_.find({chain, node});
-    if (it == branches_.end()) return std::nullopt;
-    return it->second.path;
+    if (it == branches_.end() || it->second.empty()) return std::nullopt;
+    const Branch* st = standing(it->second, storage, 0);
+    return st ? st->path : it->second.front().path;
 }
 
 void BranchKeys::load(const AggregatorStorage& storage, const std::set<UserId>* only) {
     const auto wanted = [&](const UserId& chain) { return !only || only->count(chain) > 0; };
-    for (const auto& key : storage.all_keypath_keys())
-        for (const auto& bytes : storage.get_keypath_bytes(key)) {
-            try {
-                const KeyPath kp = Serializer::decode_key_path(bytes.data(), bytes.size());
-                if (wanted(kp.root.structural_pubkey)) learn_path(kp);
-            } catch (const std::exception&) {}               // stored before the filter: skip
-        }
+    // Revocations first: which birth stands at a place is their word, and a
+    // path is kept or not by it (learn_path).
     for (const auto& chain : storage.all_revoked_chains()) {
         if (!wanted(chain)) continue;
         for (const auto& bytes : storage.get_revocation_bytes(chain)) {
@@ -413,6 +461,14 @@ void BranchKeys::load(const AggregatorStorage& storage, const std::set<UserId>* 
                 learn_revocation(Serializer::decode_revocation_cert(bytes.data(), bytes.size()));
             } catch (const std::exception&) {}
         }
+    }
+    // Paths in the order they came: of two births at one place the first
+    // stands until an ancestor names the parent's line (sync.md §10.11.3).
+    for (const auto& bytes : storage.all_keypath_bytes()) {
+        try {
+            const KeyPath kp = Serializer::decode_key_path(bytes.data(), bytes.size());
+            if (wanted(kp.root.structural_pubkey)) learn_path(kp, &storage);
+        } catch (const std::exception&) {}                   // stored before the filter: skip
     }
     // Key changes the paths did not carry, branch by branch, in order.
     std::map<Key, std::map<BlockIndex, Block>> rotations;

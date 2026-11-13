@@ -36,14 +36,6 @@ namespace aggregator {
 
 namespace {
 
-// The blocks a checked key path carries are the chain's own: births, key
-// changes, the records behind replacements (blockchain.md §7.5) — kept like any
-// block, so that a replacement block known from a path counts at the door.
-void store_path_blocks(AggregatorStorage& storage, const KeyPath& kp) {
-    for (const auto* blocks : {&kp.births, &kp.changes, &kp.records})
-        for (const Block& b : *blocks) storage.add_block(b);
-}
-
 // A fork whose rival is the owner's while the block in place is not: the
 // owner's goes in place (blockchain.md §6.7 rules 9, 12) — the views read what stands.
 void settle_forks(AggregatorStorage& storage, const BranchKeys& keys, const UserId& chain) {
@@ -55,6 +47,44 @@ void settle_forks(AggregatorStorage& storage, const BranchKeys& keys, const User
             keys.whose(*kept, storage) != BranchKeys::Whose::owner)
             storage.swap_fork(f.rival);
     }
+}
+
+// Where a block that passed the door lands (blockchain.md §6.7 rule 13,
+// sync.md §10.11.2): at its address; taken, aside as the branch's one rival;
+// a branch forked already takes a third block only when it is the owner's and
+// the one in place is not — on the line an ancestor named. It takes that place,
+// and the one it pushes out lies aside as the evidence.
+enum class Landed { accepted, duplicate, fork, fork_in_place, branch_forked };
+
+Landed land_block(AggregatorStorage& storage, const BranchKeys& keys, const Block& b) {
+    const auto in_place = [&] {
+        const auto now = storage.get_block(b.address);
+        return now && Crypto::hash_block(*now) == Crypto::hash_block(b);
+    };
+    switch (storage.place_block(b)) {
+        case AggregatorStorage::Placed::in_place:  return Landed::accepted;
+        case AggregatorStorage::Placed::duplicate: return Landed::duplicate;
+        case AggregatorStorage::Placed::rival:
+            settle_forks(storage, keys, b.address.user_id);
+            return in_place() ? Landed::fork_in_place : Landed::fork;
+        case AggregatorStorage::Placed::branch_forked: {
+            const auto there = storage.get_block(b.address);
+            if (there && keys.whose(b, storage) == BranchKeys::Whose::owner &&
+                keys.whose(*there, storage) == BranchKeys::Whose::not_owner &&
+                storage.take_place(b))
+                return Landed::fork_in_place;
+            return Landed::branch_forked;
+        }
+    }
+    return Landed::branch_forked;
+}
+
+// The blocks a checked key path carries are the chain's own: births, key
+// changes, the records behind replacements (blockchain.md §7.5) — kept like any
+// block, so that a replacement block known from a path counts at the door.
+void store_path_blocks(AggregatorStorage& storage, const BranchKeys& keys, const KeyPath& kp) {
+    for (const auto* blocks : {&kp.births, &kp.changes, &kp.records})
+        for (const Block& b : *blocks) land_block(storage, keys, b);
 }
 
 } // namespace
@@ -382,27 +412,39 @@ void AggregatorServer::setup_routes() {
                                     "and the owner's line (blockchain.md §6.7)\"}",
                                     "application/json");
                     return;
+                case BranchKeys::Verdict::place_taken:
+                    res.status = 403;
+                    res.set_content("{\"error\":\"place taken: the place of node "
+                                    + std::to_string(b.address.node_index)
+                                    + " in the tree is taken by another birth; once an ancestor "
+                                      "names the parent's line, the birth on it takes the place "
+                                      "(sync.md §10.11.3)\"}",
+                                    "application/json");
+                    return;
                 case BranchKeys::Verdict::signed_by_branch:
                     break;
             }
             // Another block already at this address: a fork of the branch,
             // kept as evidence (blockchain.md §6.7 rule 13) — its key change is not learned.
-            const auto in_place  = storage_.get_block(b.address);
-            const bool contested = in_place.has_value()
-                && !(Crypto::hash_block(*in_place) == Crypto::hash_block(b));
-            bool added = storage_.add_block(b);
-            if (added && !contested && b.type == BlockType::KEY_ROTATION) keys_.learn_rotation(b);
-            if (added && contested) settle_forks(storage_, keys_, b.address.user_id);
             // A fork answer says whose block stands on the number now: the
             // owner's upload takes it from a thief's once the line is named.
-            const auto now_in_place = contested ? storage_.get_block(b.address) : std::nullopt;
-            const bool took_place   = now_in_place.has_value()
-                && Crypto::hash_block(*now_in_place) == Crypto::hash_block(b);
+            const Landed landed = land_block(storage_, keys_, b);
+            if (landed == Landed::accepted && b.type == BlockType::KEY_ROTATION)
+                keys_.learn_rotation(b);
+            if (landed == Landed::branch_forked) {
+                res.status = 409;
+                res.set_content("{\"error\":\"branch forked: the aggregator keeps one rival per "
+                                "branch as the evidence of a fork; once an ancestor names the "
+                                "owner's line, the owner's block takes its place, upload it again "
+                                "then (blockchain.md §6.7 rule 13)\"}",
+                                "application/json");
+                return;
+            }
             res.status = 200;
-            res.set_content(!added   ? "{\"status\":\"duplicate\"}"
-                            : contested ? std::string("{\"status\":\"fork\",\"in_place\":")
-                                              + (took_place ? "true" : "false") + "}"
-                                        : "{\"status\":\"accepted\"}",
+            res.set_content(landed == Landed::duplicate ? "{\"status\":\"duplicate\"}"
+                            : landed == Landed::accepted ? "{\"status\":\"accepted\"}"
+                            : std::string("{\"status\":\"fork\",\"in_place\":")
+                                  + (landed == Landed::fork_in_place ? "true" : "false") + "}",
                             "application/json");
         } catch (const SerializationError& e) {
             res.status = 400;
@@ -947,7 +989,7 @@ void AggregatorServer::setup_routes() {
         catch (...) { res.status = 400; return; }
         UserId chain{};
         chain.bytes = ch->bytes;
-        const auto kp = keys_.path(chain, node);
+        const auto kp = keys_.path(chain, node, &storage_);
         if (!kp) { res.status = 404; return; }
         const auto bytes = Serializer::encode(*kp);
         res.set_content(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
@@ -982,6 +1024,7 @@ void AggregatorServer::setup_routes() {
         }
         PublicKey key{};
         key.bytes = k->bytes;
+        bool taken = false;
         try {
             // Checked on arrival: a path that does not lead from a root to this
             // key is refused.
@@ -991,9 +1034,11 @@ void AggregatorServer::setup_routes() {
                 KeyPathCert::verify(kp);
                 if (!(KeyPathCert::signer_key(kp) == key))
                     throw ChainIntegrityError("path leads to another key");
-                keys_.learn_path(kp);
-                store_path_blocks(storage_, kp);
+                keys_.learn_path(kp, &storage_);
+                store_path_blocks(storage_, keys_, kp);
                 settle_forks(storage_, keys_, kp.root.structural_pubkey);
+                // Another birth stands at this place for now (sync.md §10.11.3).
+                taken = !keys_.stands(kp, &storage_);
             } catch (const std::exception& e) {
                 res.status = 400;
                 res.set_content(std::string("{\"error\":\"key path does not check: ")
@@ -1008,8 +1053,8 @@ void AggregatorServer::setup_routes() {
             }
             const bool stored = storage_.put_keypath_bytes(
                 key, {req.body.begin(), req.body.end()});
-            res.set_content(stored ? "{\"status\":\"stored\"}"
-                                   : "{\"status\":\"duplicate\"}",
+            res.set_content(std::string(stored ? "{\"status\":\"stored\"" : "{\"status\":\"duplicate\"")
+                                + (taken ? ",\"place\":\"taken\"}" : "}"),
                             "application/json");
         } catch (const std::exception& e) {
             res.status = 500;
@@ -2651,8 +2696,8 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
                     reinterpret_cast<const uint8_t*>(body.data() + pos),
                     static_cast<std::size_t>(len));
                 if (KeyPathCert::signer_key(kp) == key) {
-                    keys_.learn_path(kp);                     // throws on a path that does not check
-                    store_path_blocks(storage_, kp);
+                    keys_.learn_path(kp, &storage_);          // throws on a path that does not check
+                    store_path_blocks(storage_, keys_, kp);
                     settle_forks(storage_, keys_, kp.root.structural_pubkey);
                     if (storage_.put_keypath_bytes(
                             key, {body.begin() + pos, body.begin() + pos + len}))
@@ -2678,9 +2723,12 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
             Block b = Serializer::decode_block(
                 reinterpret_cast<const uint8_t*>(data.data()), data.size());
             if (keys_.check(b, &storage_) != BranchKeys::Verdict::signed_by_branch) continue;
-            if (storage_.add_block(b)) {
+            const Landed landed = land_block(storage_, keys_, b);
+            if (landed == Landed::accepted || landed == Landed::fork ||
+                landed == Landed::fork_in_place) {
                 ++pulled;
-                if (b.type == BlockType::KEY_ROTATION) keys_.learn_rotation(b);
+                if (landed == Landed::accepted && b.type == BlockType::KEY_ROTATION)
+                    keys_.learn_rotation(b);
             }
         } catch (...) {}
     }

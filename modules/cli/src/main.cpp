@@ -561,7 +561,7 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
 
 static void upload_block(Context& ctx, const std::string& via, const Block& block);
 static bool publish_key_path(const std::string& via, const IStorage& storage,
-                             const UserId& chain, NodeIndex node);
+                             const UserId& chain, NodeIndex node, bool* place_taken = nullptr);
 
 // Writes the record and, when --via is given, uploads the block to an
 // aggregator so others can 'bc fetch' it.
@@ -1651,7 +1651,7 @@ static std::vector<std::string> cbor_bstr_array(const std::string& body) {
 // чья пломба. Путь публичен по умолчанию (blockchain.md §8): он не открывает
 // ничего сверх того, что уже несёт подпись.
 static bool publish_key_path(const std::string& via, const IStorage& storage,
-                             const UserId& chain, NodeIndex node) {
+                             const UserId& chain, NodeIndex node, bool* place_taken) {
     if (via.empty()) return false;
     try {
         const KeyPath kp    = KeyPathCert::build(storage, chain, node);
@@ -1662,6 +1662,9 @@ static bool publish_key_path(const std::string& via, const IStorage& storage,
             "/keypaths/" + to_hex(KeyPathCert::signer_key(kp).bytes),
             std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
             "application/cbor");
+        // Another birth stands at this place there for now (sync.md §10.11.3).
+        if (place_taken)
+            *place_taken = res && res->body.find("\"place\":\"taken\"") != std::string::npos;
         return res && res->status == 200;
     } catch (const std::exception&) {
         return false;  // путь не сложился — не повод рушить основную операцию
@@ -7401,6 +7404,14 @@ static void upload_block(Context& ctx, const std::string& via, const Block& bloc
         std::cerr << "upload to " << via << " refused: the replacement key starts with its "
                      "replacement block — upload the branch from it: bc block push "
                      "(blockchain.md §6.7 rule 9)\n";
+    else if (status == 403 && answer.find("place taken") != std::string::npos)
+        std::cerr << "upload to " << via << " refused: the place of this node in the tree is "
+                     "taken there by another birth; once an ancestor names the parent's line, "
+                     "the birth on it takes the place — upload again then (sync.md §10.11.3)\n";
+    else if (status == 409)
+        std::cerr << "upload to " << via << " refused: the branch is forked there already — "
+                     "one rival per branch is kept as evidence; once an ancestor names your "
+                     "line, upload again: bc block push (blockchain.md §6.7 rule 13)\n";
     else if (status == 403)
         std::cerr << "upload to " << via << " refused: the block is not signed by its "
                      "branch's key (sync.md §10.10)\n";
@@ -10084,7 +10095,8 @@ static int cmd_keypath_publish(const fs::path& data_dir, int argc, char** argv) 
         std::cerr << "Путь не сложился: " << e.what() << "\n";
         return 1;
     }
-    if (!publish_key_path(via, ctx.storage, ctx.user_id, leaf)) {
+    bool taken = false;
+    if (!publish_key_path(via, ctx.storage, ctx.user_id, leaf, &taken)) {
         std::cerr << "Склад недоступен: " << via << "\n";
         return 1;
     }
@@ -10093,6 +10105,9 @@ static int cmd_keypath_publish(const fs::path& data_dir, int argc, char** argv) 
               << "узлов в пути: " << kp.births.size() + 1 << ", смен ключа: " << kp.changes.size()
               << "  → " << via << "\n"
               << "(агрегатор проверил путь, читатель проверит его снова)\n";
+    if (taken)
+        std::cout << "место узла " << leaf << " там пока занято другим рождением: оно перейдёт "
+                     "к вашему, когда предок назовёт линию родителя (sync.md §10.11.3)\n";
     return 0;
 }
 
