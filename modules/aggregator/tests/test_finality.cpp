@@ -3,6 +3,7 @@
 // fork within the window freezes it until the line is named; after the window
 // the deal is final.
 #include "aggregator/finality.h"
+#include "aggregator/revocation_shelf.h"
 #include <blockchain/blockchain.h>
 #include <blockchain/crypto.h>
 #include <blockchain/revocation.h>
@@ -21,6 +22,7 @@ namespace {
 
 constexpr NodeIndex kLeaf   = 0x7FFF'FFFFu;
 constexpr NodeIndex kParent = (kLeaf - 1) / 2;
+constexpr NodeIndex kGrand  = (kParent - 1) / 2;
 
 // The buyer's chain as its client keeps it, and the aggregator's table beside it.
 struct Scene {
@@ -29,6 +31,7 @@ struct Scene {
     std::unique_ptr<Validator>         validator;
     std::unique_ptr<Blockchain>        bc;
     std::unique_ptr<AggregatorStorage> table;
+    BranchKeys                         door;   // what the aggregator knows of the keys
     std::map<NodeIndex, KeyPair>       keys;
     UserId                             uid{};
     Timestamp                          clock = 1'800'000'000;
@@ -62,12 +65,16 @@ struct Scene {
     }
     // The parent revokes the branch key; the certificate comes to the table now.
     void revoke(const std::optional<Hash>& last_good) {
-        const Block rev = bc->revoke_node(uid, kLeaf, Crypto::generate_keypair().pub,
-                                          kParent, keys.at(kParent), ++clock, last_good);
-        const auto cert = RevocationCert::build(*chain_db, rev.address);
-        table->put_revocation(uid, cert.block.address.node_index, Crypto::hash_block(cert.block),
-                              Serializer::encode(cert));
-        table->note_arrival(Crypto::hash_block(cert.block));
+        take(bc->revoke_node(uid, kLeaf, Crypto::generate_keypair().pub, kParent,
+                             keys.at(kParent), ++clock, last_good));
+    }
+    // A record comes to the table the way the aggregator takes it (sync.md §7.2).
+    void take(const Block& rev) {
+        const auto bytes = Serializer::encode(RevocationCert::build(*chain_db, rev.address));
+        ASSERT_EQ(admit_revocation(*table, door, uid, bytes).result, Admission::stored);
+    }
+    DealFinality finality(const Block& offer, Timestamp answered) {
+        return deal_finality(*table, door, offer, answered, 3600, now);
     }
 };
 
@@ -76,8 +83,8 @@ struct Scene {
 TEST(Finality, WithoutRevocationPendingThenFinal) {
     Scene s("plain");
     const Block offer = s.write();
-    EXPECT_EQ(deal_finality(*s.table, offer, s.now - 100, 3600, s.now).state, Finality::pending);
-    const auto f = deal_finality(*s.table, offer, s.now - 7200, 3600, s.now);
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::pending);
+    const auto f = s.finality(offer, s.now - 7200);
     EXPECT_EQ(f.state, Finality::final);
     EXPECT_EQ(f.final_at, s.now - 3600);
 }
@@ -86,7 +93,7 @@ TEST(Finality, ARevocationWithinTheWindowVoids) {
     Scene s("voided");
     const Block offer = s.write();
     s.revoke(std::nullopt);                                  // стоп-кран, линии нет
-    const auto f = deal_finality(*s.table, offer, s.now - 100, 3600, s.now);
+    const auto f = s.finality(offer, s.now - 100);
     EXPECT_EQ(f.state, Finality::voided);
     ASSERT_TRUE(f.revoked_at.has_value());
     EXPECT_LE(*f.revoked_at, f.final_at);
@@ -97,14 +104,14 @@ TEST(Finality, TheOwnersLineKeepsTheDeal) {
     const Block offer = s.write();
     const Block later = s.write();                           // хозяин писал и после оферты
     s.revoke(Crypto::hash_block(later));                     // линия до later — через оферту
-    EXPECT_EQ(deal_finality(*s.table, offer, s.now - 100, 3600, s.now).state, Finality::pending);
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::pending);
 }
 
 TEST(Finality, ARevocationAfterTheWindowComesTooLate) {
     Scene s("late");
     const Block offer = s.write();
     s.revoke(std::nullopt);
-    EXPECT_EQ(deal_finality(*s.table, offer, s.now - 7200, 3600, s.now).state, Finality::final);
+    EXPECT_EQ(s.finality(offer, s.now - 7200).state, Finality::final);
 }
 
 TEST(Finality, AForkWithinTheWindowFreezesUntilTheLineIsNamed) {
@@ -116,8 +123,21 @@ TEST(Finality, AForkWithinTheWindowFreezesUntilTheLineIsNamed) {
     const auto bytes = Serializer::encode(rival);
     rival.signature = Crypto::sign(bytes.data(), bytes.size(), s.keys.at(kLeaf).sec);
     ASSERT_TRUE(s.table->add_block(rival));                  // соперник лёг в сторону
-    EXPECT_EQ(deal_finality(*s.table, offer, s.now - 100, 3600, s.now).state, Finality::frozen);
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::frozen);
 
     s.revoke(Crypto::hash_block(offer));                     // предок назвал линию хозяина
-    EXPECT_EQ(deal_finality(*s.table, offer, s.now - 100, 3600, s.now).state, Finality::pending);
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::pending);
+}
+
+// Запись, которую отрезал предок (правило 10), сделку не отменяет. Вор с ключом
+// родителя остановил ветку покупателя; дед провёл линию родителя мимо этой записи.
+TEST(Finality, ARecordCutByAnAncestorVoidsNothing) {
+    Scene       s("cut");
+    const Block offer  = s.write();
+    const Hash  p_last = s.bc->branch_tip_hash(s.uid, kParent);   // последний свой блок родителя
+    s.take(s.bc->revoke_node(s.uid, kLeaf, std::nullopt, kParent, s.keys.at(kParent), ++s.clock));
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::voided);
+    s.take(s.bc->revoke_node(s.uid, kParent, Crypto::generate_keypair().pub, kGrand,
+                             s.keys.at(kGrand), ++s.clock, p_last));
+    EXPECT_EQ(s.finality(offer, s.now - 100).state, Finality::pending);
 }

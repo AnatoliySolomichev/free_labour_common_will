@@ -2153,8 +2153,8 @@ void AggregatorServer::setup_routes() {
                     Hash offer_hash{};
                     offer_hash.bytes = d->hash;
                     if (const auto offer = storage_.get_block_by_hash(offer_hash)) {
-                        const auto f = deal_finality(storage_, *offer, r->seen.reply.timestamp,
-                                                     *t.final_after, now);
+                        const auto f = deal_finality(storage_, keys_, *offer,
+                                                     r->seen.reply.timestamp, *t.final_after, now);
                         body += ",\"final_after\":" + std::to_string(*t.final_after)
                               + ",\"final_at\":" + std::to_string(f.final_at)
                               + ",\"finality\":\"" + finality_name(f.state) + "\"";

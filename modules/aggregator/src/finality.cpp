@@ -17,46 +17,23 @@ bool signed_by(const Block& block, const PublicKey& key) {
     return Crypto::verify(bytes.data(), bytes.size(), block.signature, key);
 }
 
-// The revocations that decide the branch: the highest author's certificates
-// from the warehouse, each checked here, in the author's block order — and the
+// The revocations that decide the branch (BranchKeys::deciding) — and the
 // earliest moment one of them came here.
 struct Decided {
     std::vector<RevocationPayload> records;
     std::optional<Timestamp>       came;
 };
 
-Decided deciding_revocations(const AggregatorStorage& storage, const UserId& chain,
-                             NodeIndex node) {
-    struct Cert {
-        uint32_t                 depth;
-        BlockIndex               block;
-        RevocationPayload        payload;
-        std::optional<Timestamp> came;
-    };
-    std::vector<Cert> certs;
-    for (const auto& bytes : storage.get_revocation_bytes(chain)) {
-        try {
-            const auto cert = Serializer::decode_revocation_cert(bytes.data(), bytes.size());
-            RevocationCert::verify(cert);
-            const auto p = RevocationCert::payload(cert);
-            if (p.revoked_node_index != node) continue;
-            certs.push_back({node_depth(cert.block.address.node_index),
-                             cert.block.address.block_index, p,
-                             storage.block_arrival(Crypto::hash_block(cert.block))});
-        } catch (const std::exception&) {}   // a certificate that does not check: none
-    }
+Decided deciding_revocations(const AggregatorStorage& storage, const BranchKeys& keys,
+                             const UserId& chain, NodeIndex node) {
     Decided out;
-    if (certs.empty()) return out;
-    const uint32_t top = std::min_element(certs.begin(), certs.end(),
-                                          [](const Cert& a, const Cert& b) {
-                                              return a.depth < b.depth;
-                                          })->depth;
-    std::sort(certs.begin(), certs.end(),
-              [](const Cert& a, const Cert& b) { return a.block < b.block; });
-    for (const Cert& c : certs) {
-        if (c.depth != top) continue;          // the higher ancestor decided
-        out.records.push_back(c.payload);
-        if (c.came && (!out.came || *c.came < *out.came)) out.came = c.came;
+    for (const Block& b : keys.deciding(chain, node, storage)) {
+        try {
+            out.records.push_back(
+                Serializer::decode_revocation_payload(b.payload.data(), b.payload.size()));
+        } catch (const std::exception&) { continue; }   // the door checked it: none such
+        const auto came = storage.block_arrival(Crypto::hash_block(b));
+        if (came && (!out.came || *came < *out.came)) out.came = came;
     }
     return out;
 }
@@ -88,14 +65,15 @@ const char* finality_name(Finality f) noexcept {
     return "pending";
 }
 
-DealFinality deal_finality(const AggregatorStorage& storage, const Block& offer,
-                           Timestamp answered, int64_t window, Timestamp now) {
+DealFinality deal_finality(const AggregatorStorage& storage, const BranchKeys& keys,
+                           const Block& offer, Timestamp answered, int64_t window,
+                           Timestamp now) {
     DealFinality out;
     out.final_at          = answered + window;
     const UserId&   chain = offer.address.user_id;
     const NodeIndex node  = offer.address.node_index;
 
-    const Decided rev = deciding_revocations(storage, chain, node);
+    const Decided rev = deciding_revocations(storage, keys, chain, node);
     std::optional<LastGood> line;
     for (const auto& p : rev.records)
         if (p.last_good) line = p.last_good;      // the latest word on the line

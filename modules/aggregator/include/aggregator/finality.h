@@ -8,6 +8,7 @@
 // line (rule 13). After the window the deal is final, whatever comes later:
 // the loss is the key owner's, bounded by the branch's purse (economy.md §5а).
 #include "aggregator.h"
+#include "branch_keys.h"
 #include <optional>
 
 namespace aggregator {
@@ -29,9 +30,11 @@ struct DealFinality {
 
 // `offer` — the buyer's deal block; `answered` — the time of the seller's
 // accepting answer as the seller wrote it (the seller's clock). The
-// revocations are the certificates in this aggregator's warehouse, checked
-// here; when each came — the arrival it was noted with.
-DealFinality deal_finality(const AggregatorStorage& storage, const Block& offer,
-                           Timestamp answered, int64_t window, Timestamp now);
+// revocations are those that decide the buyer's branch at the door
+// (BranchKeys::deciding: the highest ancestor whose records count, rule 10);
+// when each came — the arrival it was noted with.
+DealFinality deal_finality(const AggregatorStorage& storage, const BranchKeys& keys,
+                           const Block& offer, Timestamp answered, int64_t window,
+                           Timestamp now);
 
 } // namespace aggregator

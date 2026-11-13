@@ -14,7 +14,9 @@
 // replaces a known one by carrying it further; two diverging lines of the
 // branch's own key changes are the same rank, and only a revocation by an
 // ancestor settles them. Of several revocations of one branch the highest
-// ancestor's wins (as in Validator::effective_revocation). The branch's keys
+// ancestor's wins among those whose records count (rule 10) — as in
+// Validator::effective_revocation: a higher record that stops counting gives
+// the word back to a lower one (sync.md §10.11.5). The branch's keys
 // come in epochs (blockchain.md §6.7 rule 9): its own line, then each replacement a
 // revocation named, with that key's own changes. A key of a revoked epoch
 // signs only the owner's line up to the last valid block the revocation named
@@ -64,9 +66,10 @@ public:
     // line, or, after a compromise, the replacement's.
     void learn_rotation(const Block& b);
 
-    // A revocation certificate, checked on the spot (RevocationCert::verify): if
-    // its author is the highest ancestor heard yet, it decides the branch — the revoked
-    // epoch signs only the owner's line it named, and its replacement opens the next epoch (none: frozen).
+    // A revocation certificate, checked on the spot (RevocationCert::verify).
+    // Records of every ancestor are kept; the highest author whose records
+    // count decides the branch — the revoked epoch signs only the owner's line
+    // it named, and its replacement opens the next epoch (none: frozen).
     // A second record on a number of the author's branch is kept beside the
     // first (sync.md §10.11.3): which of them counts is the author's line to say.
     // Throws: SignatureError, ChainIntegrityError, RevocationError, SerializationError.
@@ -107,13 +110,20 @@ public:
     // so that it knows the same before a restart and after one.
     void forget_revocation(const RevocationCertificate& cert);
 
+    // The records that decide a branch now: the REVOCATION blocks of the
+    // highest ancestor whose records count (rule 10), in its branch order —
+    // empty when none does. For the views that read revocations themselves
+    // (deal finality, blockchain.md §11.10).
+    std::vector<Block> deciding(const UserId& chain, NodeIndex node,
+                                const AggregatorStorage& storage) const;
+
 private:
     using Key = std::pair<UserId, NodeIndex>;
     struct Branch {
         KeyPath                path;   // root → node, with every key change known
         std::vector<PublicKey> own;    // its own line: the node key, then each change
     };
-    // One record of the deciding author (blockchain.md §6.7), in its branch order.
+    // One record about a branch (blockchain.md §6.7).
     struct Record {
         BlockIndex               block = 0;
         PublicKey                revoked{};
@@ -121,11 +131,13 @@ private:
         std::optional<LastGood>  last_good;
         Block                    written;       // the REVOCATION block itself (rule 10)
         PublicKey                author_key{};  // its author's key at its place, from the certificate's path
+        uint32_t                 depth = 0;     // its author's depth: one author per depth
     };
-    // The revocations that decide a branch: the highest author's records, and
-    // the replacement lines they opened — each replacement, then its own changes.
+    // What is known of a branch's revocations: every ancestor's records, the
+    // highest author first, each author's in its branch order — which of them
+    // decide is counting()'s to say; and the replacement lines they opened —
+    // each replacement, then its own changes.
     struct Revocation {
-        uint32_t                            author_depth = 0;
         std::vector<Record>                 records;
         std::vector<std::vector<PublicKey>> lines;
     };
@@ -157,9 +169,10 @@ private:
     // come (an author known only from a certificate).
     Whose whose_locked(const Block& b, const std::vector<PublicKey>* own,
                        const AggregatorStorage* storage, int depth) const;
-    // The records of `rev` that count: their author not under revocation, or
-    // the record its author's own (rule 10). Of two on one number of the
-    // author's branch — the first that counts.
+    // The records of `rev` that decide: of the highest author whose records
+    // count — their author not under revocation, or the record its author's
+    // own (rule 10). Of two on one number of the author's branch — the first
+    // that counts.
     std::vector<Record> counting(const UserId& chain, const Revocation& rev,
                                  const AggregatorStorage* storage, int depth) const;
 

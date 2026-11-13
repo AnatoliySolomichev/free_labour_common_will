@@ -534,6 +534,68 @@ TEST(BranchKeys, TheHigherAncestorDecides) {
     }
 }
 
+// Из записей нескольких предков решает самый высокий из тех, чьи записи
+// считаются (правило 10), — как у клиента (Validator::effective_revocation).
+// Родитель заменил ключ потомка; вор ключом деда остановил потомка; прадед
+// отрезал запись вора. Слово снова за родителем, и после перезапуска тоже
+// (sync.md §10.11.5). Раньше запись родителя пропадала из памяти входа.
+TEST(BranchKeys, AHigherRecordThatStopsCountingGivesTheWordBack) {
+    Chain           a("word_back");
+    const NodeIndex parent = (kLeaf - 1) / 2;
+    const NodeIndex grand  = (parent - 1) / 2;
+    const NodeIndex great  = (grand - 1) / 2;
+    const auto      db     = std::filesystem::temp_directory_path() / "bc_branch_keys_word_back_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        const Block   b0  = a.write(a.keys.at(kLeaf));
+        const KeyPair c1  = Crypto::generate_keypair();
+        const Block   r_p = a.bc->revoke_node(a.uid, kLeaf, c1.pub, parent, a.keys.at(parent),
+                                              ++a.now, Crypto::hash_block(b0));
+        const Block   k   = a.take(c1);
+        // The old key past the line: what the thief with it would write.
+        const Block   old = a.craft(k.address.block_index, Crypto::hash_block(b0), BlockType::DATA,
+                                    {0x80}, a.keys.at(kLeaf));
+        const Hash    g_last = a.bc->branch_tip_hash(a.uid, grand);
+        const Block   r_g    = a.bc->revoke_node(a.uid, kLeaf, std::nullopt, grand,
+                                                 a.keys.at(grand), ++a.now);
+        const Block   r_gg   = a.bc->revoke_node(a.uid, grand, Crypto::generate_keypair().pub, great,
+                                                 a.keys.at(great), ++a.now, g_last);
+        storage.add_block(b0);
+        storage.add_block(k);
+        const auto cert = [&](const Block& r) { return RevocationCert::build(*a.storage, r.address); };
+
+        BranchKeys keys;
+        keys.learn_path(a.path());
+        keys.learn_revocation(cert(r_p));
+        EXPECT_EQ(keys.check(k, &storage), BranchKeys::Verdict::signed_by_branch);
+        EXPECT_EQ(keys.check(old, &storage), BranchKeys::Verdict::revoked_key);
+        keys.learn_revocation(cert(r_g));                    // стоп ключом деда
+        EXPECT_EQ(keys.check(k, &storage), BranchKeys::Verdict::foreign_signature);
+        EXPECT_EQ(keys.deciding(a.uid, kLeaf, storage).size(), 1u);
+        keys.learn_revocation(cert(r_gg));                   // прадед: запись деда вне его линии
+        EXPECT_FALSE(keys.in_force(cert(r_g), storage));
+        EXPECT_TRUE(keys.in_force(cert(r_p), storage));
+        EXPECT_EQ(keys.check(k, &storage), BranchKeys::Verdict::signed_by_branch);
+        EXPECT_EQ(keys.check(old, &storage), BranchKeys::Verdict::revoked_key);
+        const auto now_deciding = keys.deciding(a.uid, kLeaf, storage);
+        ASSERT_EQ(now_deciding.size(), 1u);
+        EXPECT_EQ(Crypto::hash_block(now_deciding[0]), Crypto::hash_block(r_p));
+
+        for (const bool lower_last : {false, true}) {       // после перезапуска, в любом порядке
+            BranchKeys again;
+            again.learn_path(a.path());
+            const std::vector<const Block*> order = lower_last
+                ? std::vector<const Block*>{&r_gg, &r_g, &r_p}
+                : std::vector<const Block*>{&r_p, &r_g, &r_gg};
+            for (const Block* r : order) again.learn_revocation(cert(*r));
+            EXPECT_EQ(again.check(k, &storage), BranchKeys::Verdict::signed_by_branch);
+            EXPECT_EQ(again.check(old, &storage), BranchKeys::Verdict::revoked_key);
+        }
+    }
+    std::filesystem::remove_all(db);
+}
+
 // Число смен ключа ничего не решает: линия смен, что расходится с известной, —
 // развилка ветки того же ранга, сколько бы звеньев в ней ни было; её ключи не
 // подписывают, пока предок не рассудит отзывом. Продолжение известной линии —

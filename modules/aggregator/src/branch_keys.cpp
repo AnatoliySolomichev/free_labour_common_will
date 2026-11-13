@@ -189,27 +189,26 @@ void BranchKeys::learn_revocation(const RevocationCertificate& cert) {
     RevocationCert::verify(cert);   // throws on a certificate that does not check
     const auto     p     = RevocationCert::payload(cert);
     const Key      k{cert.block.address.user_id, p.revoked_node_index};
-    const uint32_t depth = node_depth(cert.block.address.node_index);
-    const Record   rec{cert.block.address.block_index, p.revoked_pubkey,
-                       p.replacement_pubkey, p.last_good, cert.block,
-                       KeyPathCert::key_at(cert.path, cert.block.address.node_index,
-                                           cert.block.address.block_index)};
+    const Record rec{cert.block.address.block_index, p.revoked_pubkey,
+                     p.replacement_pubkey, p.last_good, cert.block,
+                     KeyPathCert::key_at(cert.path, cert.block.address.node_index,
+                                         cert.block.address.block_index),
+                     node_depth(cert.block.address.node_index)};
     std::lock_guard<std::mutex> lock(mu_);
-    auto [it, fresh] = revocations_.try_emplace(k);
-    auto& cur = it->second;
-    if (!fresh && depth > cur.author_depth) return;          // a lower ancestor: the higher one decided
-    if (fresh || depth < cur.author_depth) {                 // the higher ancestor decides anew
-        cur              = Revocation{};
-        cur.author_depth = depth;
-    }
-    // The same author: every record, in its block order — the earliest
-    // compromise, the latest word on the replacement and on the line. Two
-    // records on one number are a fork of the author's branch: both are kept,
-    // in the order they came, and counting() takes the one that stands.
-    const Hash mine = Crypto::hash_block(rec.written);
-    auto       pos  = std::find_if(cur.records.begin(), cur.records.end(),
-                                   [&](const Record& r) { return r.block >= rec.block; });
-    for (; pos != cur.records.end() && pos->block == rec.block; ++pos)
+    auto& cur = revocations_[k];
+    // Every ancestor's records are kept, the highest author first: a higher
+    // author's records that stop counting (rule 10) give the word back to a
+    // lower one, so nothing a lower one said may be lost. Each author's in its
+    // block order — the earliest compromise, the latest word on the
+    // replacement and on the line. Two records on one number are a fork of the
+    // author's branch: both are kept, in the order they came, and counting()
+    // takes the one that stands.
+    const Hash mine   = Crypto::hash_block(rec.written);
+    const auto before = [&](const Record& r) {
+        return r.depth < rec.depth || (r.depth == rec.depth && r.block < rec.block);
+    };
+    auto pos = std::find_if_not(cur.records.begin(), cur.records.end(), before);
+    for (; pos != cur.records.end() && pos->depth == rec.depth && pos->block == rec.block; ++pos)
         if (Crypto::hash_block(pos->written) == mine) return;          // known already
     cur.records.insert(pos, rec);
     if (rec.replacement.has_value() &&
@@ -269,21 +268,28 @@ BranchKeys::Verdict BranchKeys::check(const Block& b, const AggregatorStorage* s
 std::vector<BranchKeys::Record> BranchKeys::counting(const UserId& chain, const Revocation& rev,
                                                      const AggregatorStorage* storage,
                                                      int depth) const {
-    std::vector<Record> out;
+    std::vector<Record>     out;
+    std::optional<uint32_t> deciding;   // the highest author whose records count
     for (const Record& r : rev.records) {
+        // The highest first: once one of its records counts, a lower author's
+        // are not read (blockchain.md §4.4).
+        if (deciding && r.depth != *deciding) break;
         // One number of the author's branch holds one record: of two that count
         // the one that came first stands, as with blocks (blockchain.md §6.7
         // rule 13) — until an ancestor names the author's line and the other
         // stops counting.
         if (!out.empty() && out.back().block == r.block) continue;
         const Key author{chain, r.written.address.node_index};
-        // The author is not under revocation itself — the record counts as is.
-        if (!revocations_.count(author)) { out.push_back(r); continue; }
-        const std::vector<PublicKey> own{r.author_key};
-        const auto br = branches_.find(author);
-        if (whose_locked(r.written, br != branches_.end() ? nullptr : &own, storage, depth + 1)
-            == Whose::owner)
-            out.push_back(r);
+        bool      counts = !revocations_.count(author);   // not under revocation: as is
+        if (!counts) {
+            const std::vector<PublicKey> own{r.author_key};
+            const auto br = branches_.find(author);
+            counts = whose_locked(r.written, br != branches_.end() ? nullptr : &own, storage,
+                                  depth + 1) == Whose::owner;
+        }
+        if (!counts) continue;
+        deciding = r.depth;
+        out.push_back(r);
     }
     return out;
 }
@@ -339,6 +345,16 @@ BranchKeys::Whose BranchKeys::whose_locked(const Block& b, const std::vector<Pub
 BranchKeys::Whose BranchKeys::whose(const Block& b, const AggregatorStorage& storage) const {
     std::lock_guard<std::mutex> lock(mu_);
     return whose_locked(b, nullptr, &storage, 0);
+}
+
+std::vector<Block> BranchKeys::deciding(const UserId& chain, NodeIndex node,
+                                        const AggregatorStorage& storage) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto rev = revocations_.find({chain, node});
+    if (rev == revocations_.end()) return {};
+    std::vector<Block> out;
+    for (const Record& r : counting(chain, rev->second, &storage, 0)) out.push_back(r.written);
+    return out;
 }
 
 bool BranchKeys::in_force(const RevocationCertificate& cert,
