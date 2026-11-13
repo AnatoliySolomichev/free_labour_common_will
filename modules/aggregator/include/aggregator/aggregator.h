@@ -87,10 +87,11 @@ public:
     std::size_t revocation_count() const noexcept;
 
     // Unique per storage object in this process — with block_count() and
-    // revocation_count() (both only ever grow) it names one state of what the
-    // table of deals reads, so a reader may cache what it computed from it.
-    // A swap of a fork (swap_fork) changes what stands without changing the
-    // counts — it takes a fresh id, so the views recompute.
+    // revocation_count() it names one state of what the table of deals reads,
+    // so a reader may cache what it computed from it. A swap of a fork
+    // (swap_fork) and a record dropped from the revocation shelf
+    // (drop_revocation) change what stands without a count telling it — each
+    // takes a fresh id, so the views recompute.
     uint64_t instance_id() const noexcept { return instance_id_.load(); }
 
     // Snapshot warehouse (sync.md §7.1). Values are opaque bytes.
@@ -103,12 +104,27 @@ public:
     std::vector<Hash> all_snapshot_leaf_hashes() const;
     std::vector<Hash> all_snapshot_composition_roots() const;
 
-    // Revocation warehouse (sync.md §7.2; blockchain.md §6.7 rule 8).
-    // Certificates are opaque bytes keyed chain(32)‖BLAKE2b(bytes)(32) —
-    // identical certificates store once. The fetching node verifies them
-    // autonomously (RevocationCert::verify) — the warehouse never does.
+    // Revocation shelf (sync.md §7.2; blockchain.md §6.7 rule 8): one certificate
+    // per record — keyed chain(32)‖author(4)‖hash of the REVOCATION block(32) —
+    // and the order they came in. The same record packed with another path is
+    // the same entry. The storage keeps what it is given: what may come onto
+    // the shelf is decided by admit_revocation (revocation_shelf.h).
     // Throws: StorageError.
-    bool put_revocation_bytes(const UserId& chain, const std::vector<uint8_t>& bytes);
+    struct ShelfRecord {
+        NodeIndex            author = 0;
+        Hash                 record{};   // hash of the REVOCATION block
+        uint64_t             seq    = 0; // arrival order on this aggregator
+        std::vector<uint8_t> bytes;      // the certificate as it came
+    };
+    // False — this record is on the shelf already.
+    bool put_revocation(const UserId& chain, NodeIndex author, const Hash& record,
+                        const std::vector<uint8_t>& bytes);
+    bool has_revocation(const UserId& chain, NodeIndex author, const Hash& record) const;
+    // False — no such record. What the views computed from the shelf is stale
+    // after it: the storage takes a fresh instance_id().
+    bool drop_revocation(const UserId& chain, NodeIndex author, const Hash& record);
+    // One author's records, then every author's certificates — in arrival order.
+    std::vector<ShelfRecord>          revocations_by(const UserId& chain, NodeIndex author) const;
     std::vector<std::vector<uint8_t>> get_revocation_bytes(const UserId& chain) const;
     std::vector<UserId> all_revoked_chains() const;
 

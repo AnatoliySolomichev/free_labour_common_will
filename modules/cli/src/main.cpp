@@ -10357,15 +10357,33 @@ static int cmd_fraud_verify(int argc, char** argv) {
 
 // ── Key revocation (blockchain.md §6.7) ──────────────────────────────────────
 
-// POST a certificate to the aggregator revocation warehouse (sync.md §7.2).
+// POST a certificate to the aggregator's revocation shelf (sync.md §7.2). The
+// shelf checks what it takes; `why` — its refusal in a line, for the owner.
 static bool post_revocation_cert(const std::string& via, const UserId& chain,
-                                 const std::vector<uint8_t>& bytes) {
+                                 const std::vector<uint8_t>& bytes, std::string* why = nullptr) {
     httplib::Client cli(via);  // scheme-aware: plain host:port, http:// or https://
     cli.set_connection_timeout(5);
     const auto res = cli.Post("/revocations/" + to_hex(chain.bytes),
         std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
         "application/cbor");
-    return res && res->status == 200;
+    if (res && res->status == 200) return true;
+    if (!why) return false;
+    if (!res) { *why = "no answer"; return false; }
+    std::string said;
+    try {
+        const auto v = records::json::Reader(res->body).read();
+        if (v.is_object()) said = jstr(v.object, "error");
+    } catch (const records::json::JsonError&) {}
+    switch (res->status) {
+        case 403: *why = "the record is not in force there: its author's key is revoked and "
+                         "the record lies off the owner's line (blockchain.md §6.7 rules 6, 10)";
+                  break;
+        case 429: *why = "the shelf of this record's author is full there (sync.md §7.2)" +
+                         (said.empty() ? std::string() : ": " + said);
+                  break;
+        default:  *why = said.empty() ? "answer " + std::to_string(res->status) : said;
+    }
+    return false;
 }
 
 // One line to recognize a block by: what it says, or what kind it is.
@@ -10689,9 +10707,9 @@ static int cmd_revoke_create(const fs::path& data_dir, int argc, char** argv) {
     }
 
     if (!via.empty()) {
-        std::cerr << (post_revocation_cert(via, uid, bytes)
-                          ? "Published to " : "publish failed: ")
-                  << via << "\n";
+        std::string why;
+        if (post_revocation_cert(via, uid, bytes, &why)) std::cerr << "Published to " << via << "\n";
+        else std::cerr << "publish failed: " << via << " — " << why << "\n";
         // The replacement block after the certificate: the aggregator takes
         // the new key's blocks only from it on (sync.md §10.10).
         if (taken.has_value()) {
@@ -10731,9 +10749,10 @@ static int cmd_revoke_publish(const fs::path& data_dir, int argc, char** argv) {
 
         const auto cert = Serializer::decode_revocation_cert(bytes.data(), bytes.size());
         RevocationCert::verify(cert); // don't publish garbage
-        const bool ok = post_revocation_cert(via, cert.block.address.user_id, bytes);
-        std::cout << (ok ? "published 1 certificate to " : "publish failed: ")
-                  << via << "\n";
+        std::string why;
+        const bool  ok = post_revocation_cert(via, cert.block.address.user_id, bytes, &why);
+        if (ok) std::cout << "published 1 certificate to " << via << "\n";
+        else    std::cout << "publish failed: " << via << " — " << why << "\n";
         return ok ? 0 : 1;
     }
 
@@ -10750,7 +10769,10 @@ static int cmd_revoke_publish(const fs::path& data_dir, int argc, char** argv) {
     for (const auto& addr : addrs) {
         const auto cert  = RevocationCert::build(storage, addr);
         const auto bytes = Serializer::encode(cert);
-        if (post_revocation_cert(via, uid, bytes)) ++ok;
+        std::string why;
+        if (post_revocation_cert(via, uid, bytes, &why)) ++ok;
+        else std::cout << "  record #" << addr.block_index << " in branch " << addr.node_index
+                       << ": " << why << "\n";
     }
     std::cout << "published " << ok << "/" << addrs.size()
               << " certificate(s) to " << via << "\n";

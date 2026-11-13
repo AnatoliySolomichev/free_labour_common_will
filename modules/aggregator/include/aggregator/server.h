@@ -2,6 +2,7 @@
 
 #include "aggregator.h"
 #include "branch_keys.h"
+#include "revocation_shelf.h"
 #include "own_chain.h"
 #include <chrono>
 #include <filesystem>
@@ -56,8 +57,8 @@ public:
                      std::filesystem::path    catalog_dir   = {});
 
     static constexpr std::size_t kMailboxCap       = 1024;  // envelopes per recipient
-    static constexpr std::size_t kRevocationsPerChainCap = 256;    // certificates per chain
-    static constexpr std::size_t kRevocationCertMaxBytes = 32768;  // path ≤ 32 nodes, their births, block
+    // The revocation shelf has its own limits, per author of the records:
+    // ShelfLimits in revocation_shelf.h (sync.md §7.2).
     static constexpr std::size_t kKeyPathsPerKeyCap      = 8;      // claims per signing key
     static constexpr std::size_t kKeyPathMaxBytes        = 65536;  // path ≤ 32 nodes, births, key changes
 

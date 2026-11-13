@@ -203,10 +203,14 @@ void BranchKeys::learn_revocation(const RevocationCertificate& cert) {
         cur.author_depth = depth;
     }
     // The same author: every record, in its block order — the earliest
-    // compromise, the latest word on the replacement and on the line.
-    const auto pos = std::find_if(cur.records.begin(), cur.records.end(),
-                                  [&](const Record& r) { return r.block >= rec.block; });
-    if (pos != cur.records.end() && pos->block == rec.block) return;   // known already
+    // compromise, the latest word on the replacement and on the line. Two
+    // records on one number are a fork of the author's branch: both are kept,
+    // in the order they came, and counting() takes the one that stands.
+    const Hash mine = Crypto::hash_block(rec.written);
+    auto       pos  = std::find_if(cur.records.begin(), cur.records.end(),
+                                   [&](const Record& r) { return r.block >= rec.block; });
+    for (; pos != cur.records.end() && pos->block == rec.block; ++pos)
+        if (Crypto::hash_block(pos->written) == mine) return;          // known already
     cur.records.insert(pos, rec);
     if (rec.replacement.has_value() &&
         std::none_of(cur.lines.begin(), cur.lines.end(),
@@ -229,7 +233,7 @@ BranchKeys::Verdict BranchKeys::check(const Block& b, const AggregatorStorage* s
             if (b.address.block_index == 0 && !births.empty() &&
                 b.timestamp_claimed < births.back().timestamp_claimed)
                 return Verdict::before_birth;
-            if (!born(br->second, storage, 0)) return Verdict::revoked_key;
+            if (!born(br->second.path, storage, 0)) return Verdict::revoked_key;
             epochs.push_back(br->second.own);
             replaced.push_back(false);
         }
@@ -267,6 +271,11 @@ std::vector<BranchKeys::Record> BranchKeys::counting(const UserId& chain, const 
                                                      int depth) const {
     std::vector<Record> out;
     for (const Record& r : rev.records) {
+        // One number of the author's branch holds one record: of two that count
+        // the one that came first stands, as with blocks (blockchain.md §6.7
+        // rule 13) — until an ancestor names the author's line and the other
+        // stops counting.
+        if (!out.empty() && out.back().block == r.block) continue;
         const Key author{chain, r.written.address.node_index};
         // The author is not under revocation itself — the record counts as is.
         if (!revocations_.count(author)) { out.push_back(r); continue; }
@@ -279,14 +288,14 @@ std::vector<BranchKeys::Record> BranchKeys::counting(const UserId& chain, const 
     return out;
 }
 
-bool BranchKeys::born(const Branch& br, const AggregatorStorage* storage, int depth) const {
-    const auto path = KeyPathCert::nodes(br.path);
-    for (std::size_t k = 0; k < br.path.births.size() && k + 1 < path.size(); ++k) {
-        const Block& birth = br.path.births[k];
+bool BranchKeys::born(const KeyPath& kp, const AggregatorStorage* storage, int depth) const {
+    const auto path = KeyPathCert::nodes(kp);
+    for (std::size_t k = 0; k < kp.births.size() && k + 1 < path.size(); ++k) {
+        const Block& birth = kp.births[k];
         if (!revocations_.count({birth.address.user_id, path[k].index})) continue;
         // The parent signs with its key in force at the birth's place (blockchain.md §11.2).
         const std::vector<PublicKey> own{
-            KeyPathCert::key_at(br.path, path[k].index, birth.address.block_index)};
+            KeyPathCert::key_at(kp, path[k].index, birth.address.block_index)};
         if (whose_locked(birth, &own, storage, depth + 1) == Whose::not_owner) return false;
     }
     return true;
@@ -300,7 +309,7 @@ BranchKeys::Whose BranchKeys::whose_locked(const Block& b, const std::vector<Pub
     const auto rev = revocations_.find(k);
     if (br == branches_.end() && rev == revocations_.end() && !own) return Whose::unknown;
     // `own` marks a check of a birth or a record: the path is being walked already.
-    if (!own && br != branches_.end() && !born(br->second, storage, depth)) return Whose::not_owner;
+    if (!own && br != branches_.end() && !born(br->second.path, storage, depth)) return Whose::not_owner;
     std::vector<Record> records;
     if (rev != revocations_.end()) records = counting(k.first, rev->second, storage, depth);
     // The epochs: the own line, then each replacement a counting record named.
@@ -330,6 +339,39 @@ BranchKeys::Whose BranchKeys::whose_locked(const Block& b, const std::vector<Pub
 BranchKeys::Whose BranchKeys::whose(const Block& b, const AggregatorStorage& storage) const {
     std::lock_guard<std::mutex> lock(mu_);
     return whose_locked(b, nullptr, &storage, 0);
+}
+
+bool BranchKeys::in_force(const RevocationCertificate& cert,
+                          const AggregatorStorage& storage) const {
+    const Key author{cert.block.address.user_id, cert.block.address.node_index};
+    std::lock_guard<std::mutex> lock(mu_);
+    // Rule 6: a node born off its parent's line is no author of anything.
+    if (!born(cert.path, &storage, 0)) return false;
+    // Rule 10, as counting() reads it: an author not under revocation — as is.
+    if (!revocations_.count(author)) return true;
+    const std::vector<PublicKey> own{
+        KeyPathCert::key_at(cert.path, author.second, cert.block.address.block_index)};
+    return whose_locked(cert.block, branches_.count(author) ? nullptr : &own, &storage, 1)
+           == Whose::owner;
+}
+
+void BranchKeys::forget_revocation(const RevocationCertificate& cert) {
+    RevocationPayload p{};
+    try { p = RevocationCert::payload(cert); } catch (const std::exception&) { return; }
+    const Hash gone = Crypto::hash_block(cert.block);
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = revocations_.find({cert.block.address.user_id, p.revoked_node_index});
+    if (it == revocations_.end()) return;
+    auto& records = it->second.records;
+    // A replacement line it opened stays while other records do: no record
+    // names it any more, so it signs nothing — as after a restart, where it is
+    // not opened at all.
+    records.erase(std::remove_if(records.begin(), records.end(), [&](const Record& r) {
+                      return r.written.address == cert.block.address &&
+                             Crypto::hash_block(r.written) == gone;
+                  }),
+                  records.end());
+    if (records.empty()) revocations_.erase(it);
 }
 
 std::optional<KeyPath> BranchKeys::path(const UserId& chain, NodeIndex node) const {

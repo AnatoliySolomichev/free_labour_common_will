@@ -65,7 +65,8 @@ struct Scene {
         const Block rev = bc->revoke_node(uid, kLeaf, Crypto::generate_keypair().pub,
                                           kParent, keys.at(kParent), ++clock, last_good);
         const auto cert = RevocationCert::build(*chain_db, rev.address);
-        table->put_revocation_bytes(uid, Serializer::encode(cert));
+        table->put_revocation(uid, cert.block.address.node_index, Crypto::hash_block(cert.block),
+                              Serializer::encode(cert));
         table->note_arrival(Crypto::hash_block(cert.block));
     }
 };

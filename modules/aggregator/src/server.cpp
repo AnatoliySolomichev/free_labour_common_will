@@ -632,10 +632,11 @@ void AggregatorServer::setup_routes() {
         snapshot_manifest(res, false);
     });
 
-    // ── Revocation warehouse (sync.md §7.2; blockchain.md §6.7 rule 8) ────────
+    // ── Revocation shelf (sync.md §7.2; blockchain.md §6.7 rule 8) ────────────
     //
-    // Self-verifying certificates; bytes in, bytes out — the fetching node runs
-    // RevocationCert::verify itself, the warehouse never parses.
+    // Self-verifying certificates, checked on arrival (admit_revocation): what
+    // does not check is not taken, and each author of records has a shelf of
+    // its own. The fetching node runs RevocationCert::verify itself all the same.
 
     // Registered before /revocations/:chain — httplib matches in registration order.
     svr.Get("/revocations/manifest", [&](const httplib::Request&, httplib::Response& res) {
@@ -658,34 +659,33 @@ void AggregatorServer::setup_routes() {
             res.set_content("{\"error\":\"invalid chain id\"}", "application/json");
             return;
         }
-        if (req.body.empty() || req.body.size() > kRevocationCertMaxBytes) {
-            res.status = 400;
-            res.set_content("{\"error\":\"bad size\"}", "application/json");
-            return;
-        }
         UserId chain{};
         chain.bytes = ch->bytes;
         try {
-            if (storage_.get_revocation_bytes(chain).size() >= kRevocationsPerChainCap) {
-                res.status = 429;
-                res.set_content("{\"error\":\"revocation list full\"}", "application/json");
-                return;
-            }
-            const bool stored = storage_.put_revocation_bytes(
-                chain, {req.body.begin(), req.body.end()});
             // A certificate that checks names the replacement key the revoked
             // branch signs with from now on (sync.md §10.10); when it came here
             // decides the deals whose window it falls into (blockchain.md §11.10).
-            try {
-                const auto cert = Serializer::decode_revocation_cert(
-                    reinterpret_cast<const uint8_t*>(req.body.data()), req.body.size());
-                keys_.learn_revocation(cert);
-                storage_.note_arrival(Crypto::hash_block(cert.block));
-                settle_forks(storage_, keys_, chain);
-            } catch (const std::exception&) {}
-            res.set_content(stored ? "{\"status\":\"stored\"}"
-                                   : "{\"status\":\"duplicate\"}",
-                            "application/json");
+            const Admitted taken =
+                admit_revocation(storage_, keys_, chain, {req.body.begin(), req.body.end()});
+            const auto refuse = [&](int status, const std::string& lead) {
+                res.status = status;
+                res.set_content("{\"error\":\"" + json_escape(lead + taken.why) + "\"}",
+                                "application/json");
+            };
+            switch (taken.result) {
+                case Admission::stored:
+                    settle_forks(storage_, keys_, chain);
+                    res.set_content("{\"status\":\"stored\"}", "application/json");
+                    return;
+                case Admission::duplicate:
+                    res.set_content("{\"status\":\"duplicate\"}", "application/json");
+                    return;
+                case Admission::not_a_certificate:
+                    return refuse(400, "certificate does not check: ");
+                case Admission::another_chain: return refuse(400, "");
+                case Admission::not_in_force:  return refuse(403, "");
+                case Admission::shelf_full:    return refuse(429, "");
+            }
         } catch (const std::exception& e) {
             res.status = 500;
             res.set_content(std::string("{\"error\":\"") + e.what() + "\"}",
@@ -2580,10 +2580,11 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
         } catch (...) {}
     }
 
-    // 4. Pull revocation certificates (sync.md §7.2): merge per-chain lists —
-    // content-addressed storage dedupes; certificates are self-verifying and
-    // checked by end clients; one that checks here too names the replacement
-    // key of its branch (sync.md §10.10).
+    // 4. Pull revocation certificates (sync.md §7.2): each one through the same
+    // door as an upload (admit_revocation) — the peer is not taken at its word.
+    // One that is taken names the replacement key of its branch (sync.md §10.10);
+    // one whose time has not come (its author's own revocation or replacement
+    // block is not here yet) is asked for again on the next round.
     for (const Hash& ch : manifest_hashes("/revocations/manifest")) {
         auto res = cli.Get("/revocations/" + to_hex(ch.bytes));
         if (!res || res->status != 200) continue;
@@ -2608,15 +2609,12 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
             const long long len = head(2);
             if (len < 0 || pos + len > body.size()) break;
             try {
-                if (storage_.put_revocation_bytes(
-                        chain, {body.begin() + pos, body.begin() + pos + len}))
+                const Admitted taken = admit_revocation(
+                    storage_, keys_, chain, {body.begin() + pos, body.begin() + pos + len});
+                if (taken.result == Admission::stored) {
                     ++gossiped;
-                const auto cert = Serializer::decode_revocation_cert(
-                    reinterpret_cast<const uint8_t*>(body.data() + pos),
-                    static_cast<std::size_t>(len));
-                keys_.learn_revocation(cert);
-                storage_.note_arrival(Crypto::hash_block(cert.block));
-                settle_forks(storage_, keys_, chain);
+                    settle_forks(storage_, keys_, chain);
+                }
             } catch (...) {}
             pos += static_cast<std::size_t>(len);
         }

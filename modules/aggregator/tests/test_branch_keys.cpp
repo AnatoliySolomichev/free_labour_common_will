@@ -677,8 +677,8 @@ void revoke_after(Chain& chain, const Block& last, AggregatorStorage& storage) {
     const Block     rev    = chain.bc->revoke_node(chain.uid, kLeaf, Crypto::generate_keypair().pub, parent,
                                                    chain.keys.at(parent), ++chain.now,
                                                    Crypto::hash_block(last));
-    storage.put_revocation_bytes(
-        chain.uid, Serializer::encode(RevocationCert::build(*chain.storage, rev.address)));
+    storage.put_revocation(chain.uid, rev.address.node_index, Crypto::hash_block(rev),
+                           Serializer::encode(RevocationCert::build(*chain.storage, rev.address)));
 }
 
 // Слияние — два блока, по одному в ветке каждой стороны (blockchain.md §6.4):

@@ -67,6 +67,8 @@ public:
     // A revocation certificate, checked on the spot (RevocationCert::verify): if
     // its author is the highest ancestor heard yet, it decides the branch — the revoked
     // epoch signs only the owner's line it named, and its replacement opens the next epoch (none: frozen).
+    // A second record on a number of the author's branch is kept beside the
+    // first (sync.md §10.11.3): which of them counts is the author's line to say.
     // Throws: SignatureError, ChainIntegrityError, RevocationError, SerializationError.
     void learn_revocation(const RevocationCertificate& cert);
 
@@ -89,6 +91,21 @@ public:
     // against the line's decides.
     enum class Whose { owner, not_owner, unknown };
     Whose whose(const Block& b, const AggregatorStorage& storage) const;
+
+    // Whether a revocation record is in force now — for the shelf of its author
+    // (sync.md §7.2; blockchain.md §6.7 rules 6, 10): every birth on the path to
+    // the author stands, and the record is the author's own — the author is not
+    // under revocation, or the record lies on the owner's line of the author's
+    // branch. A record that is not may come back: the line is named or moved, or
+    // the word that cut it turns out a thief's. `cert` has passed
+    // RevocationCert::verify.
+    // Throws: SignatureError, ChainIntegrityError, SerializationError — a path
+    // that does not check.
+    bool in_force(const RevocationCertificate& cert, const AggregatorStorage& storage) const;
+
+    // A record dropped from the shelf: what the door remembers of it goes too,
+    // so that it knows the same before a restart and after one.
+    void forget_revocation(const RevocationCertificate& cert);
 
 private:
     using Key = std::pair<UserId, NodeIndex>;
@@ -132,16 +149,17 @@ private:
                        const std::vector<PublicKey>& epoch, const Block& b,
                        const AggregatorStorage* storage);
 
-    // Whether every birth on the branch's path stands: each one is its parent's
-    // block, and a revocation of the parent cuts it like any other (blockchain.md §11.2).
-    bool born(const Branch& br, const AggregatorStorage* storage, int depth) const;
+    // Whether every birth on a path stands: each one is its parent's block, and
+    // a revocation of the parent cuts it like any other (blockchain.md §11.2).
+    bool born(const KeyPath& path, const AggregatorStorage* storage, int depth) const;
 
     // whose(), under mu_: `own` — the branch's own line when its path has not
     // come (an author known only from a certificate).
     Whose whose_locked(const Block& b, const std::vector<PublicKey>* own,
                        const AggregatorStorage* storage, int depth) const;
     // The records of `rev` that count: their author not under revocation, or
-    // the record its author's own (rule 10).
+    // the record its author's own (rule 10). Of two on one number of the
+    // author's branch — the first that counts.
     std::vector<Record> counting(const UserId& chain, const Revocation& rev,
                                  const AggregatorStorage* storage, int depth) const;
 

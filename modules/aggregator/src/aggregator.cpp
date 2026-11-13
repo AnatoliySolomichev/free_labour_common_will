@@ -2,6 +2,7 @@
 #include "blockchain/serializer.h"
 #include "blockchain/errors.h"
 #include <lmdb.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -71,7 +72,8 @@ struct AggregatorStorage::Impl {
     MDB_dbi  dbi_idea  = 0; // ideas:       payload_hash → N×40B witness list
     MDB_dbi  dbi_leaf  = 0; // snap_leaves: leaf_hash → opaque LeafRecord bytes
     MDB_dbi  dbi_comp  = 0; // snap_comps:  parent_root → left‖right (64B)
-    MDB_dbi  dbi_rev   = 0; // revocations: chain(32)‖blake2b(bytes)(32) → certificate bytes
+    MDB_dbi  dbi_rev   = 0; // revocation_shelf: chain(32)‖author(4)‖record hash(32) → seq(8)‖certificate
+                            //   bytes; the one-byte key 0x00 → the last seq given out
     MDB_dbi  dbi_kpath = 0; // keypaths: signing_key(32)‖blake2b(bytes)(32) → node path bytes
     MDB_dbi  dbi_arr   = 0; // arrivals: block_hash → first seen here (int64, little-endian)
     MDB_dbi  dbi_fork  = 0; // forks:    block_hash → CBOR(Block), a rival at a taken address
@@ -104,7 +106,7 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "ideas",       MDB_CREATE, &impl_->dbi_idea)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "snap_leaves", MDB_CREATE, &impl_->dbi_leaf)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "snap_comps",  MDB_CREATE, &impl_->dbi_comp)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "revocations", MDB_CREATE, &impl_->dbi_rev))  != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "revocation_shelf", MDB_CREATE, &impl_->dbi_rev)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "keypaths",    MDB_CREATE, &impl_->dbi_kpath)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "arrivals",    MDB_CREATE, &impl_->dbi_arr))   != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "forks",       MDB_CREATE, &impl_->dbi_fork))  != MDB_SUCCESS) {
@@ -520,47 +522,140 @@ std::vector<Hash> AggregatorStorage::all_snapshot_composition_roots() const {
     return all_keys(impl_->env, impl_->dbi_comp, "snap_comp_manifest");
 }
 
-// ── Revocation warehouse (sync.md §7.2; blockchain.md §6.7 rule 8) ────────────
+// ── Revocation shelf (sync.md §7.2; blockchain.md §6.7 rule 8) ────────────────
+//
+// The table "revocations" of older bases held opaque bytes by their content
+// and is not opened any more: what lay there was never checked.
 
-bool AggregatorStorage::put_revocation_bytes(const UserId& chain,
-                                             const std::vector<uint8_t>& bytes) {
-    const Hash content = Crypto::hash(bytes.data(), bytes.size());
-    std::array<uint8_t, 64> key{};
-    std::memcpy(key.data(),      chain.bytes.data(),   32);
-    std::memcpy(key.data() + 32, content.bytes.data(), 32);
+namespace {
 
-    MDB_val mk{key.size(),   key.data()};
-    MDB_val mv{bytes.size(), const_cast<uint8_t*>(bytes.data())};
+constexpr std::size_t kShelfKey = 68;   // chain(32) ‖ author(4, BE) ‖ record hash(32)
+
+std::array<uint8_t, kShelfKey> shelf_key(const UserId& chain, NodeIndex author,
+                                         const Hash& record) noexcept {
+    std::array<uint8_t, kShelfKey> k{};
+    std::memcpy(k.data(), chain.bytes.data(), 32);
+    be32(k.data() + 32, author);
+    std::memcpy(k.data() + 36, record.bytes.data(), 32);
+    return k;
+}
+
+void be64(uint8_t* p, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<uint8_t>(v >> (8 * (7 - i)));
+}
+uint64_t rd64(const uint8_t* p) noexcept {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+// One entry of the shelf under the cursor; false for the counter and for
+// anything that is not an entry.
+bool shelf_entry(const MDB_val& mk, const MDB_val& mv, AggregatorStorage::ShelfRecord& out) {
+    if (mk.mv_size != kShelfKey || mv.mv_size < 8) return false;
+    const auto* k = static_cast<const uint8_t*>(mk.mv_data);
+    const auto* v = static_cast<const uint8_t*>(mv.mv_data);
+    out.author = (uint32_t(k[32]) << 24) | (uint32_t(k[33]) << 16) | (uint32_t(k[34]) << 8) | k[35];
+    std::memcpy(out.record.bytes.data(), k + 36, 32);
+    out.seq = rd64(v);
+    out.bytes.assign(v + 8, v + mv.mv_size);
+    return true;
+}
+
+// Every entry whose key starts with `prefix`, in arrival order.
+std::vector<AggregatorStorage::ShelfRecord> shelf_scan(MDB_env* env, MDB_dbi dbi,
+                                                       const uint8_t* prefix, std::size_t n) {
+    std::vector<AggregatorStorage::ShelfRecord> out;
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn), "shelf_scan: begin");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, dbi, &cur) != MDB_SUCCESS) { mdb_txn_abort(txn); return out; }
+    std::array<uint8_t, kShelfKey> from{};
+    std::memcpy(from.data(), prefix, n);
+    MDB_val mk{from.size(), from.data()}, mv{};
+    for (int rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
+         rc == MDB_SUCCESS && mk.mv_size >= n && std::memcmp(mk.mv_data, prefix, n) == 0;
+         rc = mdb_cursor_get(cur, &mk, &mv, MDB_NEXT)) {
+        AggregatorStorage::ShelfRecord r;
+        if (shelf_entry(mk, mv, r)) out.push_back(std::move(r));
+    }
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.seq < b.seq; });
+    return out;
+}
+
+} // namespace
+
+bool AggregatorStorage::put_revocation(const UserId& chain, NodeIndex author, const Hash& record,
+                                       const std::vector<uint8_t>& bytes) {
+    auto key = shelf_key(chain, author, record);
+    uint8_t counter = 0x00;
+    MDB_val mk{key.size(), key.data()}, ck{1, &counter}, cv{};
     MDB_txn* txn;
     lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "put_revocation: begin");
-    int rc = mdb_put(txn, impl_->dbi_rev, &mk, &mv, MDB_NOOVERWRITE);
+    uint64_t seq = 0;
+    int rc = mdb_get(txn, impl_->dbi_rev, &ck, &cv);
+    if (rc == MDB_SUCCESS && cv.mv_size == 8) seq = rd64(static_cast<const uint8_t*>(cv.mv_data));
+    else if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "put_revocation: seq"); }
+    ++seq;
+
+    std::vector<uint8_t> value(8 + bytes.size());
+    be64(value.data(), seq);
+    std::copy(bytes.begin(), bytes.end(), value.begin() + 8);
+    MDB_val mv{value.size(), value.data()};
+    rc = mdb_put(txn, impl_->dbi_rev, &mk, &mv, MDB_NOOVERWRITE);
     if (rc == MDB_KEYEXIST) { mdb_txn_abort(txn); return false; }
     if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "put_revocation"); }
+    std::array<uint8_t, 8> next{};
+    be64(next.data(), seq);
+    MDB_val nv{next.size(), next.data()};
+    rc = mdb_put(txn, impl_->dbi_rev, &ck, &nv, 0);
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "put_revocation: seq"); }
     lcheck(mdb_txn_commit(txn), "put_revocation: commit");
     return true;
+}
+
+bool AggregatorStorage::has_revocation(const UserId& chain, NodeIndex author,
+                                       const Hash& record) const {
+    auto key = shelf_key(chain, author, record);
+    MDB_val mk{key.size(), key.data()}, mv{};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "has_revocation: begin");
+    const int rc = mdb_get(txn, impl_->dbi_rev, &mk, &mv);
+    mdb_txn_abort(txn);
+    if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) lcheck(rc, "has_revocation");
+    return rc == MDB_SUCCESS;
+}
+
+bool AggregatorStorage::drop_revocation(const UserId& chain, NodeIndex author,
+                                        const Hash& record) {
+    auto key = shelf_key(chain, author, record);
+    MDB_val mk{key.size(), key.data()};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "drop_revocation: begin");
+    const int rc = mdb_del(txn, impl_->dbi_rev, &mk, nullptr);
+    if (rc == MDB_NOTFOUND) { mdb_txn_abort(txn); return false; }
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "drop_revocation"); }
+    lcheck(mdb_txn_commit(txn), "drop_revocation: commit");
+    instance_id_ = fresh_instance_id();
+    return true;
+}
+
+std::vector<AggregatorStorage::ShelfRecord>
+AggregatorStorage::revocations_by(const UserId& chain, NodeIndex author) const {
+    std::array<uint8_t, 36> prefix{};
+    std::memcpy(prefix.data(), chain.bytes.data(), 32);
+    be32(prefix.data() + 32, author);
+    return shelf_scan(impl_->env, impl_->dbi_rev, prefix.data(), prefix.size());
 }
 
 std::vector<std::vector<uint8_t>>
 AggregatorStorage::get_revocation_bytes(const UserId& chain) const {
     std::vector<std::vector<uint8_t>> result;
-    MDB_txn* txn;
-    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "get_revocations: begin");
-    MDB_cursor* cur;
-    if (mdb_cursor_open(txn, impl_->dbi_rev, &cur) != MDB_SUCCESS) {
-        mdb_txn_abort(txn); return {};
-    }
-    std::array<uint8_t, 64> prefix{};
-    std::memcpy(prefix.data(), chain.bytes.data(), 32);
-    MDB_val mk{prefix.size(), prefix.data()}, mv{};
-    int rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
-    while (rc == MDB_SUCCESS && mk.mv_size == 64 &&
-           std::memcmp(mk.mv_data, chain.bytes.data(), 32) == 0) {
-        result.emplace_back(static_cast<const uint8_t*>(mv.mv_data),
-                            static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
-        rc = mdb_cursor_get(cur, &mk, &mv, MDB_NEXT);
-    }
-    mdb_cursor_close(cur);
-    mdb_txn_abort(txn);
+    for (auto& r : shelf_scan(impl_->env, impl_->dbi_rev, chain.bytes.data(), 32))
+        result.push_back(std::move(r.bytes));
     return result;
 }
 
@@ -574,7 +669,7 @@ std::vector<UserId> AggregatorStorage::all_revoked_chains() const {
     }
     MDB_val mk{}, mv{};
     while (mdb_cursor_get(cur, &mk, &mv, MDB_NEXT) == MDB_SUCCESS) {
-        if (mk.mv_size != 64) continue;
+        if (mk.mv_size != kShelfKey) continue;
         UserId c;
         std::memcpy(c.bytes.data(), mk.mv_data, 32);
         if (result.empty() || !(result.back() == c))   // keys sorted: dedupe run
@@ -667,8 +762,11 @@ std::size_t AggregatorStorage::revocation_count() const noexcept {
         if (mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return 0;
         MDB_stat st{};
         mdb_stat(txn, impl_->dbi_rev, &st);
+        uint8_t counter = 0x00;                       // the arrival counter is no record
+        MDB_val ck{1, &counter}, cv{};
+        const bool has_counter = mdb_get(txn, impl_->dbi_rev, &ck, &cv) == MDB_SUCCESS;
         mdb_txn_abort(txn);
-        return static_cast<std::size_t>(st.ms_entries);
+        return static_cast<std::size_t>(st.ms_entries) - (has_counter ? 1 : 0);
     } catch (...) { return 0; }
 }
 
