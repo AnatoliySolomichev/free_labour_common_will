@@ -408,11 +408,54 @@ BranchRevocationStatus Validator::status_over(const UserId& user_id, NodeIndex n
     return out;
 }
 
+std::vector<PublicKey> Validator::replacement_lineage(const BlockAddress& at,
+                                                      const RevocationState& st) const {
+    std::vector<PublicKey> keys;
+    if (!st.replacement_pubkey) return keys;
+    keys.push_back(*st.replacement_pubkey);
+    const BlockIndex from =
+        !st.last_good || st.last_good->index == EMPTY_BRANCH_INDEX ? 0 : st.last_good->index + 1;
+    for (BlockIndex i = from; i < at.block_index; ++i)
+        for (const Block& b : blocks_at({at.user_id, at.node_index, i}))
+            if (b.type == BlockType::KEY_ROTATION && b.payload.size() >= 32 &&
+                block_signed_by(b, keys.back())) {
+                PublicKey next{};
+                std::copy(b.payload.begin(), b.payload.begin() + 32, next.bytes.begin());
+                keys.push_back(next);
+                break;
+            }
+    return keys;
+}
+
+bool Validator::signed_by_replacement(const Block& b, const RevocationState& st) const {
+    for (const PublicKey& k : replacement_lineage(b.address, st))
+        if (block_signed_by(b, k)) return true;
+    return false;
+}
+
+bool Validator::node_stands(const UserId& user_id, const Node& node) const {
+    if (node.index == 0) return true;
+    const NodeIndex parent = (node.index - 1) / 2;
+    if (!standing_node(user_id, parent)) return false;
+    const auto st = effective_revocation(user_id, parent);
+    if (!st) return true;
+    const auto birth = block_with_hash({user_id, parent, node.birth.index}, node.birth.hash);
+    return birth && birth_stands(*birth, *st);
+}
+
+bool Validator::owners_block(const Block& block) const {
+    const auto st = effective_revocation(block.address.user_id, block.address.node_index);
+    if (!st) return true;
+    const bool own = storage_.has_block(block.address) &&
+                     Crypto::hash_block(storage_.get_block(block.address)) == Crypto::hash_block(block);
+    return author_record_counts(block, own, *st);
+}
+
 bool Validator::birth_stands(const Block& birth, const RevocationState& st) const {
     // Born by the replacement the revocation named, past the line: its epoch
     // starts there (rule 9). A rotated successor of the replacement is not
     // recognized here — MVP, as in author_record_counts.
-    if (st.replacement_pubkey && block_signed_by(birth, *st.replacement_pubkey) &&
+    if (signed_by_replacement(birth, st) &&
         (!st.last_good || st.last_good->index == EMPTY_BRANCH_INDEX ||
          birth.address.block_index > st.last_good->index))
         return true;
@@ -588,10 +631,9 @@ bool Validator::author_record_counts(const Block& record, bool own_branch,
         }
     }
     // An imported certificate comes without the author's branch: by the number
-    // against the named line, or signed by the author's replacement (a rotated successor of the
-    // replacement is not recognized here — MVP simplification).
-    const bool by_replacement = author_state.replacement_pubkey.has_value()
-        && block_signed_by(record, *author_state.replacement_pubkey);
+    // against the named line, or signed by the author's replacement — or a key
+    // it rotated to, its rotations imported with the paths.
+    const bool by_replacement = signed_by_replacement(record, author_state);
     const auto& line = author_state.last_good;
     return by_replacement || (line.has_value() && line->index != EMPTY_BRANCH_INDEX &&
                               record.address.block_index <= line->index);

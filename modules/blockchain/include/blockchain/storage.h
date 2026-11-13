@@ -78,18 +78,26 @@ public:
     static constexpr std::size_t kBeside = 8;   // kept beside one address or place
 
     // A block of another chain: in place if its address is free, else beside
-    // the one there. False — it is here already, or the address holds kBeside
-    // beside it. Throws: StorageError.
-    virtual bool keep_external_block(const Block& block) = 0;
+    // the one there. When kBeside lie beside it already, the newest of them
+    // that `gives_way` takes no place any more and this one takes it — only if
+    // this one does not give way itself: a record that counts pushes out one
+    // that does not (sync.md §10.11.3). False — it is here already, or there is
+    // no room for it. Throws: StorageError.
+    virtual bool keep_external_block(
+        const Block& block, const std::function<bool(const Block&)>& gives_way = nullptr) = 0;
 
     // Every block of another chain at an address: the one in place, then those
     // beside it, in the order they came. Throws: StorageError.
     virtual std::vector<Block> external_blocks_at(const BlockAddress& address) const = 0;
 
     // A node of another chain's tree: in place if its place is free, else beside
-    // the one there — another birth at the same place. False — this birth is
-    // here already, or the place holds kBeside beside it. Throws: StorageError.
-    virtual bool keep_node(const UserId& user_id, const Node& node) = 0;
+    // the one there — another birth at the same place. When the place holds
+    // kBeside beside it, a node that does not give way takes the place of the
+    // newest that does: a birth that stands pushes out one that does not.
+    // False — this birth is here already, or there is no room for it.
+    // Throws: StorageError.
+    virtual bool keep_node(const UserId& user_id, const Node& node,
+                           const std::function<bool(const Node&)>& gives_way = nullptr) = 0;
 
     // Every node at a place: the one in place, then those beside it, in the
     // order they came. Throws: StorageError.
@@ -155,9 +163,11 @@ public:
     void  for_each_external_block(
         std::function<bool(const Block&)> visitor) const override;
 
-    bool               keep_external_block(const Block& block) override;
+    bool               keep_external_block(
+        const Block& block, const std::function<bool(const Block&)>& gives_way = nullptr) override;
     std::vector<Block> external_blocks_at(const BlockAddress& address) const override;
-    bool               keep_node(const UserId& user_id, const Node& node) override;
+    bool               keep_node(const UserId& user_id, const Node& node,
+                                 const std::function<bool(const Node&)>& gives_way = nullptr) override;
     std::vector<Node>  nodes_at(const UserId& user_id, NodeIndex index) const override;
 
     void put_snapshot(

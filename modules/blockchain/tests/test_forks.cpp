@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -107,15 +108,20 @@ struct Reader {
         storage.reset();
         std::filesystem::remove_all(dir);
     }
+    // As bc does: the path's blocks first, then its nodes; where the room
+    // beside is full, what is not the owner's gives way.
+    bool block_gives_way(const Block& x) const { return !validator->owners_block(x); }
     void path(const UserId& chain, const KeyPath& kp) {
-        for (const Node& n : KeyPathCert::nodes(kp)) storage->keep_node(chain, n);
-        for (const auto* blocks : {&kp.births, &kp.changes, &kp.records})
-            for (const Block& b : *blocks) storage->keep_external_block(b);
+        for (const auto* blocks : {&kp.records, &kp.births, &kp.changes})
+            for (const Block& b : *blocks)
+                storage->keep_external_block(b, [&](const Block& x) { return block_gives_way(x); });
+        for (const Node& n : KeyPathCert::nodes(kp))
+            storage->keep_node(chain, n, [&](const Node& x) { return !validator->node_stands(chain, x); });
     }
     void cert(const RevocationCertificate& c) {
         RevocationCert::verify(c);
         path(c.block.address.user_id, c.path);
-        storage->keep_external_block(c.block);
+        storage->keep_external_block(c.block, [&](const Block& x) { return block_gives_way(x); });
     }
 };
 
@@ -241,4 +247,92 @@ TEST(Forks, OfTwoBirthsAtOnePlaceTheOneOnTheParentsLineStands) {
     const auto leaf = r.validator->standing_node(owner.uid, kLeaf);
     ASSERT_TRUE(leaf.has_value());                         // лист родился до кражи: стоит
     EXPECT_EQ(leaf->working_pubkey, owner.keys.at(kLeaf).pub);
+}
+
+// Вор с ключом родителя может заранее занять все места рядом с номером, куда
+// потом встанет запись хозяина. Когда мест нет, запись, которая считается,
+// вытесняет запись, которая не считается (sync.md §10.11.3).
+TEST(Forks, TheThiefCannotCrowdOutTheOwnersRecord) {
+    Chain owner("crowd_record");
+    std::vector<std::unique_ptr<Chain>> thieves;
+    std::vector<Block>                  forged;
+    for (int i = 0; i <= static_cast<int>(IStorage::kBeside); ++i) {
+        thieves.push_back(std::make_unique<Chain>(owner, "crowd_record_t" + std::to_string(i)));
+        Chain& t = *thieves.back();
+        t.now += 7 * (i + 1);                              // свои отпечатки у каждой копии
+        t.stop(kLeaf, kParent, t.keys.at(kParent));         // №1
+        forged.push_back(t.stop(kLeaf, kParent, t.keys.at(kParent)));   // №2
+    }
+    const KeyPair p1 = Crypto::generate_keypair(), c1 = Crypto::generate_keypair();
+    owner.replace(kParent, kGrand, owner.keys.at(kGrand), p1);
+    owner.bc->take_replacement(owner.uid, kParent, p1, ++owner.now);
+    const Block mine = owner.replace(kLeaf, kParent, p1, c1);
+    ASSERT_EQ(mine.address, forged[0].address);
+
+    Reader r("crowd_record_reader");
+    for (std::size_t i = 0; i < forged.size(); ++i) r.cert(thieves[i]->cert(forged[i]));
+    ASSERT_EQ(r.storage->external_blocks_at(mine.address).size(), 1 + IStorage::kBeside);
+    r.cert(owner.cert(mine));
+    const auto at = r.storage->external_blocks_at(mine.address);
+    EXPECT_EQ(at.size(), 1 + IStorage::kBeside);
+    EXPECT_TRUE(std::any_of(at.begin(), at.end(), [&](const Block& b) {
+        return Crypto::hash_block(b) == Crypto::hash_block(mine);
+    }));
+    const auto st = r.validator->effective_revocation(owner.uid, kLeaf);
+    ASSERT_TRUE(st.has_value());
+    ASSERT_TRUE(st->replacement_pubkey.has_value());
+    EXPECT_EQ(*st->replacement_pubkey, c1.pub);
+}
+
+// То же с рождениями: девять рождений вора на одном месте не вытесняют
+// рождение хозяина новым ключом родителя.
+TEST(Forks, TheThiefCannotCrowdOutTheOwnersBirth) {
+    Chain           owner("crowd_birth");
+    const NodeIndex child  = kLeaf + 1;
+    const Hash      p_last = owner.bc->branch_tip_hash(owner.uid, kParent);
+    std::vector<std::unique_ptr<Chain>> thieves;
+    std::vector<KeyPath>                forged;
+    for (int i = 0; i <= static_cast<int>(IStorage::kBeside); ++i) {
+        thieves.push_back(std::make_unique<Chain>(owner, "crowd_birth_t" + std::to_string(i)));
+        forged.push_back(thieves.back()->give_birth(child, Crypto::generate_keypair()));
+    }
+    const KeyPair p1 = Crypto::generate_keypair(), kd = Crypto::generate_keypair();
+    owner.bc->revoke_node(owner.uid, kParent, p1.pub, kGrand, owner.keys.at(kGrand), ++owner.now, p_last);
+    owner.bc->take_replacement(owner.uid, kParent, p1, ++owner.now);
+    const KeyPath dp = owner.give_birth(child, kd, p1);
+
+    Reader r("crowd_birth_reader");
+    for (const KeyPath& tp : forged) r.path(owner.uid, tp);
+    ASSERT_EQ(r.storage->nodes_at(owner.uid, child).size(), 1 + IStorage::kBeside);
+    r.path(owner.uid, dp);
+    const auto st = r.validator->standing_node(owner.uid, child);
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->working_pubkey, kd.pub);
+}
+
+// После замены хозяин сменил новый ключ родителя обычной сменой (blockchain.md §6.6).
+// Рождение и запись, подписанные сменённым ключом, читатель признаёт: смены
+// ключа замены идут с путями. Раньше признавался только сам ключ замены.
+TEST(Forks, AReplacementThatRotatedStillSigns) {
+    Chain           owner("rotated");
+    const NodeIndex child  = kLeaf + 1;
+    const Hash      p_last = owner.bc->branch_tip_hash(owner.uid, kParent);
+    const KeyPair   p1 = Crypto::generate_keypair(), p2 = Crypto::generate_keypair();
+    const KeyPair   kd = Crypto::generate_keypair(), c1 = Crypto::generate_keypair();
+    owner.bc->revoke_node(owner.uid, kParent, p1.pub, kGrand, owner.keys.at(kGrand), ++owner.now, p_last);
+    owner.bc->take_replacement(owner.uid, kParent, p1, ++owner.now);
+    owner.bc->rotate_key(owner.uid, kParent, p1, p2, ++owner.now);
+    const KeyPath dp  = owner.give_birth(child, kd, p2);
+    const Block   rec = owner.replace(kLeaf, kParent, p2, c1);
+
+    Reader r("rotated_reader");
+    r.path(owner.uid, dp);
+    r.cert(owner.cert(rec));
+    const auto st = r.validator->standing_node(owner.uid, child);
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->working_pubkey, kd.pub);
+    const auto leaf = r.validator->effective_revocation(owner.uid, kLeaf);
+    ASSERT_TRUE(leaf.has_value());
+    ASSERT_TRUE(leaf->replacement_pubkey.has_value());
+    EXPECT_EQ(*leaf->replacement_pubkey, c1.pub);
 }

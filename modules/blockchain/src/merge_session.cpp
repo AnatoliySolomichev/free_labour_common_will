@@ -207,18 +207,23 @@ void MergeSession::import_partner_data(const BranchTipInfo& partner_tip) {
     // Another birth at a known place, another block on a known address — a
     // fork of the partner's tree or branch — is kept beside the first, not
     // dropped (sync.md §10.11.3): which one stands is the owner's line to say.
-    for (const Node& node : KeyPathCert::nodes(partner_tip.path))
-        storage_.keep_node(partner_id, node);
+    // Where the room beside is full, what is not the owner's gives way. The
+    // blocks come first: a birth stands or not by them.
+    const auto block_gives_way = [&](const Block& x) { return !validator_.owners_block(x); };
+    const auto node_gives_way  = [&](const Node& n) { return !validator_.node_stands(partner_id, n); };
 
     // Births, key changes and the records behind replacements: what a later
     // check of this chain walks (blockchain.md §7.5).
-    for (const auto* blocks : {&partner_tip.path.births, &partner_tip.path.changes,
-                               &partner_tip.path.records})
+    for (const auto* blocks : {&partner_tip.path.records, &partner_tip.path.births,
+                               &partner_tip.path.changes})
         for (const Block& b : *blocks)
-            if (!storage_.has_block(b.address)) storage_.keep_external_block(b);
+            if (!storage_.has_block(b.address)) storage_.keep_external_block(b, block_gives_way);
+
+    for (const Node& node : KeyPathCert::nodes(partner_tip.path))
+        storage_.keep_node(partner_id, node, node_gives_way);
 
     if (partner_tip.tip_block.has_value() && !storage_.has_block(partner_tip.tip_block->address))
-        storage_.keep_external_block(*partner_tip.tip_block);
+        storage_.keep_external_block(*partner_tip.tip_block, block_gives_way);
 }
 
 } // namespace blockchain

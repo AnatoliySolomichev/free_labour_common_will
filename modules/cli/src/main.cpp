@@ -550,12 +550,20 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
             if (!(cert.block.address.user_id == chain))
                 throw RevocationError("certificate belongs to another chain");
 
-            if (!own || !(*own == chain))
-                for (const auto& node : KeyPathCert::nodes(cert.path)) storage.keep_node(chain, node);
-            for (const auto* blocks : {&cert.path.births, &cert.path.changes, &cert.path.records})
+            // The path's blocks first — the records behind replacements carry the
+            // word a birth or a record stands by; where the room beside is
+            // full, what is not the owner's gives way.
+            const Validator v(storage);
+            const auto block_gives_way = [&](const Block& x) { return !v.owners_block(x); };
+            for (const auto* blocks : {&cert.path.records, &cert.path.births, &cert.path.changes})
                 for (const Block& b : *blocks)
-                    if (!storage.has_block(b.address)) storage.keep_external_block(b);
-            if (!storage.has_block(cert.block.address)) storage.keep_external_block(cert.block);
+                    if (!storage.has_block(b.address)) storage.keep_external_block(b, block_gives_way);
+            if (!own || !(*own == chain))
+                for (const auto& node : KeyPathCert::nodes(cert.path))
+                    storage.keep_node(chain, node,
+                                      [&](const Node& n) { return !v.node_stands(chain, n); });
+            if (!storage.has_block(cert.block.address))
+                storage.keep_external_block(cert.block, block_gives_way);
 
             r.touched.insert(RevocationCert::payload(cert).revoked_node_index);
             ++r.imported;
@@ -694,11 +702,16 @@ static bool signed_by_branch(Context& ctx, const std::string& via, const Block& 
                 if (KeyPathCert::verify(kp) == chain && KeyPathCert::node(kp) == node) {
                     // Another birth at a known place lies beside the first (sync.md §10.11.3).
                     if (!(chain == ctx.user_id)) {
-                        for (const Node& n : KeyPathCert::nodes(kp)) ctx.storage.keep_node(chain, n);
-                        for (const auto* blocks : {&kp.births, &kp.changes, &kp.records})
+                        for (const auto* blocks : {&kp.records, &kp.births, &kp.changes})
                             for (const Block& pb : *blocks)
                                 if (!ctx.storage.has_block(pb.address))
-                                    ctx.storage.keep_external_block(pb);
+                                    ctx.storage.keep_external_block(pb, [&](const Block& x) {
+                                        return !ctx.validator.owners_block(x);
+                                    });
+                        for (const Node& n : KeyPathCert::nodes(kp))
+                            ctx.storage.keep_node(chain, n, [&](const Node& x) {
+                                return !ctx.validator.node_stands(chain, x);
+                            });
                     }
                     got = kp;
                 }

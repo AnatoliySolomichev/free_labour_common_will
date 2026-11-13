@@ -428,11 +428,16 @@ bool LmdbStorage::has_external_block(const BlockAddress& address) const noexcept
 
 namespace {
 
-// Entries beside `prefix` in arrival order (the key carries the sequence): raw
-// values, for the caller to decode.
-std::vector<std::vector<uint8_t>> beside(MDB_txn* txn, MDB_dbi dbi, const uint8_t* prefix,
-                                         std::size_t n) {
-    std::vector<std::vector<uint8_t>> out;
+// One entry beside a block or node: its key — prefix ‖ sequence — and value.
+struct BesideEntry {
+    std::vector<uint8_t> key;
+    std::vector<uint8_t> value;
+};
+
+// Entries beside `prefix` in arrival order (the key carries the sequence).
+std::vector<BesideEntry> beside_entries(MDB_txn* txn, MDB_dbi dbi, const uint8_t* prefix,
+                                        std::size_t n) {
+    std::vector<BesideEntry> out;
     MDB_cursor* cur;
     if (mdb_cursor_open(txn, dbi, &cur) != MDB_SUCCESS) return out;
     std::vector<uint8_t> from(prefix, prefix + n);
@@ -441,23 +446,57 @@ std::vector<std::vector<uint8_t>> beside(MDB_txn* txn, MDB_dbi dbi, const uint8_
     for (int rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
          rc == MDB_SUCCESS && mk.mv_size == n + 8 && std::memcmp(mk.mv_data, prefix, n) == 0;
          rc = mdb_cursor_get(cur, &mk, &mv, MDB_NEXT))
-        out.emplace_back(static_cast<const uint8_t*>(mv.mv_data),
-                         static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
+        out.push_back({{static_cast<const uint8_t*>(mk.mv_data),
+                        static_cast<const uint8_t*>(mk.mv_data) + mk.mv_size},
+                       {static_cast<const uint8_t*>(mv.mv_data),
+                        static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size}});
     mdb_cursor_close(cur);
     return out;
 }
 
-// The next key beside `prefix`: prefix ‖ (count + 1), big-endian.
-std::vector<uint8_t> beside_key(const uint8_t* prefix, std::size_t n, std::size_t count) {
+std::vector<std::vector<uint8_t>> beside(MDB_txn* txn, MDB_dbi dbi, const uint8_t* prefix,
+                                         std::size_t n) {
+    std::vector<std::vector<uint8_t>> out;
+    for (auto& e : beside_entries(txn, dbi, prefix, n)) out.push_back(std::move(e.value));
+    return out;
+}
+
+// The next key beside `prefix`: prefix ‖ (the last sequence + 1), big-endian.
+std::vector<uint8_t> beside_key(const uint8_t* prefix, std::size_t n,
+                                const std::vector<BesideEntry>& there) {
+    uint64_t last = 0;
+    if (!there.empty())
+        for (std::size_t i = 0; i < 8; ++i) last = (last << 8) | there.back().key[n + i];
     std::vector<uint8_t> k(prefix, prefix + n);
-    const uint64_t seq = count + 1;
+    const uint64_t seq = last + 1;
     for (int i = 7; i >= 0; --i) k.push_back(static_cast<uint8_t>(seq >> (8 * i)));
     return k;
 }
 
+// Room beside a full address or place: the newest entry that gives way goes,
+// if the newcomer does not give way itself. Returns whether there is room.
+template <class T, class Decode>
+bool make_room(MDB_txn* txn, MDB_dbi dbi, std::vector<BesideEntry>& there, const T& newcomer,
+               const std::function<bool(const T&)>& gives_way, Decode decode) {
+    if (there.size() < IStorage::kBeside) return true;
+    if (!gives_way || gives_way(newcomer)) return false;
+    for (auto it = there.rbegin(); it != there.rend(); ++it) {
+        std::optional<T> old;
+        try { old = decode(it->value.data(), it->value.size()); }
+        catch (const SerializationError&) {}
+        if (old && !gives_way(*old)) continue;
+        MDB_val k{it->key.size(), it->key.data()};
+        if (mdb_del(txn, dbi, &k, nullptr) != MDB_SUCCESS) return false;
+        there.erase(std::next(it).base());
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
-bool LmdbStorage::keep_external_block(const Block& block) {
+bool LmdbStorage::keep_external_block(const Block& block,
+                                      const std::function<bool(const Block&)>& gives_way) {
     auto       k    = block_key(block.address);
     const auto v    = Serializer::encode(block);
     const Hash mine = Crypto::hash_block(block);
@@ -479,11 +518,17 @@ bool LmdbStorage::keep_external_block(const Block& block) {
             mdb_txn_abort(txn);
             return false;
         }
-        const auto next = beside(txn, impl_->dbi_ext_beside, k.data(), k.size());
-        for (const auto& b : next)
-            if (same(b.data(), b.size())) { mdb_txn_abort(txn); return false; }
-        if (next.size() >= kBeside) { mdb_txn_abort(txn); return false; }
-        auto    bk = beside_key(k.data(), k.size(), next.size());
+        auto next = beside_entries(txn, impl_->dbi_ext_beside, k.data(), k.size());
+        for (const auto& e : next)
+            if (same(e.value.data(), e.value.size())) { mdb_txn_abort(txn); return false; }
+        if (!make_room<Block>(txn, impl_->dbi_ext_beside, next, block, gives_way,
+                              [](const uint8_t* p, std::size_t n) {
+                                  return Serializer::decode_block(p, n);
+                              })) {
+            mdb_txn_abort(txn);
+            return false;
+        }
+        auto    bk = beside_key(k.data(), k.size(), next);
         MDB_val bmk{bk.size(), bk.data()}, mv{v.size(), const_cast<uint8_t*>(v.data())};
         rc = mdb_put(txn, impl_->dbi_ext_beside, &bmk, &mv, MDB_NOOVERWRITE);
     }
@@ -518,7 +563,8 @@ std::vector<Block> LmdbStorage::external_blocks_at(const BlockAddress& address) 
     return out;
 }
 
-bool LmdbStorage::keep_node(const UserId& user_id, const Node& node) {
+bool LmdbStorage::keep_node(const UserId& user_id, const Node& node,
+                            const std::function<bool(const Node&)>& gives_way) {
     auto       k = node_key(user_id, node.index);
     const auto v = Serializer::encode(node);
     MDB_val    mk{k.size(), k.data()}, there{};
@@ -540,11 +586,17 @@ bool LmdbStorage::keep_node(const UserId& user_id, const Node& node) {
             mdb_txn_abort(txn);
             return false;
         }
-        const auto next = beside(txn, impl_->dbi_node_beside, k.data(), k.size());
-        for (const auto& n : next)
-            if (same(n.data(), n.size())) { mdb_txn_abort(txn); return false; }
-        if (next.size() >= kBeside) { mdb_txn_abort(txn); return false; }
-        auto    bk = beside_key(k.data(), k.size(), next.size());
+        auto next = beside_entries(txn, impl_->dbi_node_beside, k.data(), k.size());
+        for (const auto& e : next)
+            if (same(e.value.data(), e.value.size())) { mdb_txn_abort(txn); return false; }
+        if (!make_room<Node>(txn, impl_->dbi_node_beside, next, node, gives_way,
+                             [](const uint8_t* p, std::size_t n) {
+                                 return Serializer::decode_node(p, n);
+                             })) {
+            mdb_txn_abort(txn);
+            return false;
+        }
+        auto    bk = beside_key(k.data(), k.size(), next);
         MDB_val bmk{bk.size(), bk.data()}, mv{v.size(), const_cast<uint8_t*>(v.data())};
         rc = mdb_put(txn, impl_->dbi_node_beside, &bmk, &mv, MDB_NOOVERWRITE);
     }

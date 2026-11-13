@@ -149,8 +149,9 @@ public:
                             const std::vector<Block>& more) const;
 
     // Whether a birth stands under a revocation of the parent (rule 6): on the
-    // owner's line it names, or past it signed by the replacement it named —
-    // that replacement's epoch (rule 9); with no line named nothing stands yet.
+    // owner's line it names, or past it signed by the replacement it named or a
+    // key that replacement rotated to — its epoch (rule 9); with no line named
+    // nothing stands yet.
     bool birth_stands(const Block& birth, const RevocationState& st) const;
 
     // blockchain.md §6.7 rule 6: true if any edge on the path root→node was created under a
@@ -166,6 +167,17 @@ public:
     // root. nullopt — none stands, or the path is not here. Until an ancestor
     // names the parent's line, the first that came stands.
     std::optional<Node> standing_node(const UserId& user_id, NodeIndex index) const;
+
+    // Whether a node stands at its place (rule 6): its parent stands, and its
+    // birth stands under the parent's revocation, if there is one.
+    bool node_stands(const UserId& user_id, const Node& node) const;
+
+    // Whether a block of a branch is its owner's under the branch's revocation
+    // (blockchain.md §6.7 rules 9, 10, 12): there is none; or the block lies on
+    // the owner's line it names; or a replacement it named signed it — or a key
+    // that replacement rotated to before the block's place. For a REVOCATION
+    // block that is rule 10: the record counts.
+    bool owners_block(const Block& block) const;
 
     // blockchain.md §6.7 rule 11 — the acceptance-time check: match a partner's branch tip
     // against local revocation knowledge (own records + imported certificates).
@@ -196,6 +208,14 @@ private:
 
     // The block at `addr` whose hash is `hash`, own or another chain's.
     std::optional<Block> block_with_hash(const BlockAddress& addr, const Hash& hash) const;
+
+    // The keys the replacement a revocation named signs with before `at`'s
+    // place in the replaced branch: the replacement, then each key its
+    // KEY_ROTATION blocks there pass on, each signed by the key before it — as
+    // stored here, own or imported (blockchain.md §6.6, rule 9).
+    std::vector<PublicKey> replacement_lineage(const BlockAddress& at,
+                                               const RevocationState& st) const;
+    bool signed_by_replacement(const Block& b, const RevocationState& st) const;
 
     // The records of the winning (highest) ancestor, in its branch order.
     std::vector<std::pair<BlockAddress, RevocationPayload>> winning_records(

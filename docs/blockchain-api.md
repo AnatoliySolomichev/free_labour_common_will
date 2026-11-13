@@ -426,14 +426,19 @@ public:
     // прихода, до kBeside. Какой из них считается — решает Validator по линии хозяина.
     static constexpr std::size_t kBeside = 8;
 
-    // Чужой блок: на место, если адрес свободен, иначе рядом. false — уже есть
-    // или рядом лежит kBeside. Бросает: StorageError
-    virtual bool keep_external_block(const Block& block) = 0;
+    // Чужой блок: на место, если адрес свободен, иначе рядом. Когда рядом уже
+    // kBeside, место уступает самый новый из тех, для кого gives_way — true, и
+    // только если сам блок не уступает: запись в силе вытесняет запись не в силе.
+    // false — уже есть или места нет. Бросает: StorageError
+    virtual bool keep_external_block(const Block& block,
+        const std::function<bool(const Block&)>& gives_way = nullptr) = 0;
     // Все чужие блоки по адресу: тот, что на месте, затем лежащие рядом.
     virtual std::vector<Block> external_blocks_at(const BlockAddress& address) const = 0;
     // Узел чужого дерева: на место, если оно свободно, иначе рядом — другое
-    // рождение на том же месте. false — это рождение уже есть или рядом kBeside.
-    virtual bool keep_node(const UserId& user_id, const Node& node) = 0;
+    // рождение на том же месте; уступка — как у блоков: стоящее рождение
+    // вытесняет нестоящее. false — это рождение уже есть или места нет.
+    virtual bool keep_node(const UserId& user_id, const Node& node,
+        const std::function<bool(const Node&)>& gives_way = nullptr) = 0;
     // Все узлы на месте: тот, что на месте, затем лежащие рядом.
     virtual std::vector<Node> nodes_at(const UserId& user_id, NodeIndex index) const = 0;
 
@@ -526,6 +531,16 @@ public:
     // подписанное его заменой (blockchain.md §6.7, правила 6, 9), — под стоящим
     // родителем, до корня. nullopt — ни одно не стоит или пути нет.
     std::optional<Node> standing_node(const UserId& user_id, NodeIndex index) const;
+
+    // Стоит ли узел на своём месте: стоит родитель, и рождение стоит под отзывом
+    // родителя, если он есть (правило 6).
+    bool node_stands(const UserId& user_id, const Node& node) const;
+
+    // Блок ли это хозяина ветки под её отзывом (правила 9, 10, 12): отзыва нет;
+    // или блок на линии хозяина; или его подписала замена, названная отзывом, —
+    // или ключ, на который она сменилась до места блока. Для записи REVOCATION
+    // это правило 10: запись считается.
+    bool owners_block(const Block& block) const;
 
     // Запись REVOCATION, назначившая `key` заменой узла: последняя считающаяся
     // у решающего автора (blockchain.md §6.7, правило 9). Из двух записей на одном
@@ -859,6 +874,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.9** — уступка мест рядом: `keep_external_block` и `keep_node` с правилом уступки; `Validator::owners_block`, `Validator::node_stands`; сменённый ключ замены признаётся в правилах 6 и 10 (`sync.md §10.11.3`).
 - **v0.8** — развилки чужих цепей (решение участника 2026-11-13, `sync.md §10.11.3`): `IStorage::keep_external_block`, `IStorage::external_blocks_at`, `IStorage::keep_node`, `IStorage::nodes_at`, `IStorage::kBeside`; таблицы `external_beside` и `nodes_beside`; `Validator::standing_node`; записи на номере читаются все, считается первая по правилу 10; рождения и записи замены ищутся по отпечатку; `birth_stands` принимает рождение заменой после линии.
 - **v0.7** — блок замены (решение участника 2026-11-02, `blockchain.md §6.7`, правило 9): `Blockchain::take_replacement`, `Validator::replacement_record`; в `BranchRevocationStatus` — `awaiting_replacement`, `line`, `continuation_off_line`; эпоха замены начинается только её блоком.
 - **v0.6** — узел без подписи (решение участника 2026-11-02, `blockchain.md §11.2`): `Node::parent_hash` и `Node::parent_sig` убраны, `Node::root_sig` — самоподпись корня; узел — вывод из блока рождения (`node_born`), начало ветки — `branch_origin`. `KeyPath` = {root, births, changes, records}, `RevocationCertificate` и `BranchTipInfo` несут его; `KeyPathCert::key_at`, `Validator::key_at`. `BlockType::KEY_REPLACEMENT`, `ReplacementPayload`. `verify_node_path` и `check_birth` убраны.
