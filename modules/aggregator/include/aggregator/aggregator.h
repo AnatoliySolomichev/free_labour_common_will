@@ -123,8 +123,11 @@ public:
     // False — no such record. What the views computed from the shelf is stale
     // after it: the storage takes a fresh instance_id().
     bool drop_revocation(const UserId& chain, NodeIndex author, const Hash& record);
-    // One author's records, then every author's certificates — in arrival order.
+    // One author's records, every author's records, every author's
+    // certificates — in arrival order; and how many records the chain holds.
     std::vector<ShelfRecord>          revocations_by(const UserId& chain, NodeIndex author) const;
+    std::vector<ShelfRecord>          revocations_of(const UserId& chain) const;
+    std::size_t                       revocations_in(const UserId& chain) const;
     std::vector<std::vector<uint8_t>> get_revocation_bytes(const UserId& chain) const;
     std::vector<UserId> all_revoked_chains() const;
 

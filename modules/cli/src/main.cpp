@@ -10378,7 +10378,7 @@ static bool post_revocation_cert(const std::string& via, const UserId& chain,
         case 403: *why = "the record is not in force there: its author's key is revoked and "
                          "the record lies off the owner's line (blockchain.md §6.7 rules 6, 10)";
                   break;
-        case 429: *why = "the shelf of this record's author is full there (sync.md §7.2)" +
+        case 429: *why = "the shelf is full there (sync.md §7.2)" +
                          (said.empty() ? std::string() : ": " + said);
                   break;
         default:  *why = said.empty() ? "answer " + std::to_string(res->status) : said;

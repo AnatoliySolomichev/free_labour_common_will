@@ -684,7 +684,8 @@ void AggregatorServer::setup_routes() {
                     return refuse(400, "certificate does not check: ");
                 case Admission::another_chain: return refuse(400, "");
                 case Admission::not_in_force:  return refuse(403, "");
-                case Admission::shelf_full:    return refuse(429, "");
+                case Admission::shelf_full:
+                case Admission::chain_full:    return refuse(429, "");
             }
         } catch (const std::exception& e) {
             res.status = 500;

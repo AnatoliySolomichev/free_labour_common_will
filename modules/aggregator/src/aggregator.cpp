@@ -651,6 +651,30 @@ AggregatorStorage::revocations_by(const UserId& chain, NodeIndex author) const {
     return shelf_scan(impl_->env, impl_->dbi_rev, prefix.data(), prefix.size());
 }
 
+std::vector<AggregatorStorage::ShelfRecord>
+AggregatorStorage::revocations_of(const UserId& chain) const {
+    return shelf_scan(impl_->env, impl_->dbi_rev, chain.bytes.data(), 32);
+}
+
+std::size_t AggregatorStorage::revocations_in(const UserId& chain) const {
+    std::size_t n = 0;
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "revocations_in: begin");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, impl_->dbi_rev, &cur) != MDB_SUCCESS) { mdb_txn_abort(txn); return 0; }
+    std::array<uint8_t, kShelfKey> from{};
+    std::memcpy(from.data(), chain.bytes.data(), 32);
+    MDB_val mk{from.size(), from.data()}, mv{};
+    for (int rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
+         rc == MDB_SUCCESS && mk.mv_size == kShelfKey &&
+         std::memcmp(mk.mv_data, chain.bytes.data(), 32) == 0;
+         rc = mdb_cursor_get(cur, &mk, &mv, MDB_NEXT))
+        ++n;
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    return n;
+}
+
 std::vector<std::vector<uint8_t>>
 AggregatorStorage::get_revocation_bytes(const UserId& chain) const {
     std::vector<std::vector<uint8_t>> result;

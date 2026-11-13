@@ -30,6 +30,9 @@ constexpr NodeIndex kLeaf   = 0x7FFF'FFFFu;
 constexpr NodeIndex kParent = (kLeaf - 1) / 2;
 constexpr NodeIndex kGrand  = (kParent - 1) / 2;
 constexpr NodeIndex kGreat  = (kGrand - 1) / 2;
+constexpr NodeIndex kLeaf2  = kLeaf + 2;            // a leaf of another parent
+constexpr NodeIndex kQ      = (kLeaf2 - 1) / 2;     // the parent's sibling: the same grandfather
+static_assert((kQ - 1) / 2 == kGrand && kQ != kParent, "Q is the parent's sibling");
 
 std::filesystem::path tmp(const std::string& name) {
     return std::filesystem::temp_directory_path() / ("bc_shelf_" + name);
@@ -78,6 +81,12 @@ struct Chain {
     }
 
     Hash tip(NodeIndex node) const { return bc->branch_tip_hash(uid, node); }
+    // The second subtree: Q born in the grandfather's branch, a leaf in Q's.
+    void grow_q() {
+        for (NodeIndex idx : path_indices(kLeaf2))
+            if (!keys.count(idx)) keys[idx] = Crypto::generate_keypair();
+        bc->ensure_path(uid, kLeaf2, [&](NodeIndex idx) { return keys.at(idx); });
+    }
     // A record of `author` about `node`: a stop, or a replacement with a line.
     Block stop(NodeIndex node, NodeIndex author, const KeyPair& with) {
         return bc->revoke_node(uid, node, std::nullopt, author, with, ++now);
@@ -240,8 +249,9 @@ TEST(RevocationShelf, WhatLostForceFreesItsPlaceAndIsNotTakenAnew) {
     EXPECT_EQ(t.storage->revocations_by(owner.uid, kParent).size(), 6u);   // три в запасе, три в силе
 }
 
-// Запас тоже ограничен: сверх него уходит самое старое, и из памяти входа тоже.
-TEST(RevocationShelf, TheOldestOfWhatLiesAsideGoesFirst) {
+// Запас тоже ограничен: сверх него уходит самое новое, и из памяти входа тоже.
+// Вор пишет после кражи, а записи хозяина, ждущие возврата, обычно старше.
+TEST(RevocationShelf, TheNewestOfWhatLiesAsideGoesFirst) {
     Chain             owner("aside");
     Chain             thief(owner, "aside_thief");
     Table             t("aside");
@@ -261,9 +271,9 @@ TEST(RevocationShelf, TheOldestOfWhatLiesAsideGoesFirst) {
 
     const auto left = t.storage->revocations_by(owner.uid, kParent);
     ASSERT_EQ(left.size(), 2u);
-    EXPECT_EQ(left[0].record, Crypto::hash_block(stolen[2]));              // младшая из трёх
+    EXPECT_EQ(left[0].record, Crypto::hash_block(stolen[0]));              // старшая из трёх
     EXPECT_EQ(left[1].record, Crypto::hash_block(mine));
-    EXPECT_FALSE(t.storage->has_revocation(owner.uid, kParent, Crypto::hash_block(stolen[0])));
+    EXPECT_FALSE(t.storage->has_revocation(owner.uid, kParent, Crypto::hash_block(stolen[2])));
 }
 
 // Запись, потерявшая силу, возвращается сама, когда слово, которое её отрезало,
@@ -443,4 +453,71 @@ TEST(RevocationShelf, OfTwoRecordsOnOneNumberTheFirstStandsUntilALineIsNamed) {
         EXPECT_EQ(t.keys.check(k_owner, t.storage.get()) == first, owner_first);
         EXPECT_EQ(t.keys.check(k_thief, t.storage.get()) == first, !owner_first);
     }
+}
+
+// Общий предел цепи (решение участника 2026-11-13): запись в силе уступает
+// место только записи предка своего автора — он и так вправе её перекрыть.
+// Запись из соседнего поддерева никого не вытесняет; ответ называет узел,
+// под которым пишется большинство записей.
+TEST(RevocationShelf, OnlyAnAncestorsRecordPushesOutARecordInForce) {
+    Chain a("chain_limit");
+    a.grow_q();
+    Table             t("chain_limit");
+    const ShelfLimits limits{64, 64, 32768, 3};
+    const Block q1 = a.stop(kLeaf2, kQ, a.keys.at(kQ));
+    const Block p1 = a.stop(kLeaf, kParent, a.keys.at(kParent));
+    const Block p2 = a.stop(kLeaf, kParent, a.keys.at(kParent));
+    for (const Block* r : {&q1, &p1, &p2}) ASSERT_EQ(t.take(a, a.cert(*r), limits), Admission::stored);
+
+    // Q is no ancestor of the parent, nor the parent of itself: nothing gives way.
+    const Block q2 = a.stop(kLeaf2, kQ, a.keys.at(kQ));
+    const auto  no = admit_revocation(*t.storage, t.keys, a.uid, a.cert(q2), limits);
+    EXPECT_EQ(no.result, Admission::chain_full);
+    EXPECT_NE(no.why.find("node " + std::to_string(kParent) + " or below"), std::string::npos) << no.why;
+    EXPECT_FALSE(t.storage->has_revocation(a.uid, kQ, Crypto::hash_block(q2)));
+    EXPECT_EQ(t.keys.deciding(a.uid, kLeaf2, *t.storage).size(), 1u);     // и вход его забыл
+    EXPECT_EQ(t.take(a, a.cert(a.stop(kLeaf, kParent, a.keys.at(kParent))), limits),
+              Admission::chain_full);
+
+    // The grandfather stands above both: the newest record below it gives way.
+    const Block g = a.stop(kLeaf, kGrand, a.keys.at(kGrand));
+    EXPECT_EQ(t.take(a, a.cert(g), limits), Admission::stored);
+    EXPECT_EQ(t.storage->revocations_in(a.uid), 3u);
+    EXPECT_FALSE(t.storage->has_revocation(a.uid, kParent, Crypto::hash_block(p2)));
+    EXPECT_TRUE(t.storage->has_revocation(a.uid, kParent, Crypto::hash_block(p1)));
+    EXPECT_TRUE(t.storage->has_revocation(a.uid, kQ, Crypto::hash_block(q1)));
+}
+
+// Вор с ключом родителя забил общий предел записями в силе. Хозяин режет его
+// отзывом деда: запись деда сначала узнаётся, записи вора теряют силу и сами
+// уступают место. Честная запись из соседнего поддерева не тронута, а
+// следующая честная встаёт на место записи вора.
+TEST(RevocationShelf, WhatLostForceGivesWayFirstWhenTheChainIsFull) {
+    Chain owner("chain_cure");
+    owner.grow_q();
+    Chain             thief(owner, "chain_cure_thief");
+    Table             t("chain_cure");
+    const ShelfLimits limits{64, 64, 32768, 3};
+    const Block x1 = thief.stop(kLeaf, kParent, thief.keys.at(kParent));
+    const Block x2 = thief.stop(kLeaf, kParent, thief.keys.at(kParent));
+    ASSERT_EQ(t.take(thief, thief.cert(x1), limits), Admission::stored);
+    ASSERT_EQ(t.take(thief, thief.cert(x2), limits), Admission::stored);
+    // The owner's record came last: the newest in force, and below the grandfather too.
+    const Block q1 = owner.stop(kLeaf2, kQ, owner.keys.at(kQ));
+    ASSERT_EQ(t.take(owner, owner.cert(q1), limits), Admission::stored);
+
+    const Block q2 = owner.stop(kLeaf2, kQ, owner.keys.at(kQ));
+    EXPECT_EQ(t.take(owner, owner.cert(q2), limits), Admission::chain_full);
+
+    const Block cut = owner.replace(kParent, kGrand, owner.keys.at(kGrand), Crypto::generate_keypair());
+    EXPECT_EQ(t.take(owner, owner.cert(cut), limits), Admission::stored);
+    EXPECT_TRUE(t.storage->has_revocation(owner.uid, kQ, Crypto::hash_block(q1)));
+    EXPECT_FALSE(t.storage->has_revocation(owner.uid, kParent, Crypto::hash_block(x2)));
+    EXPECT_TRUE(t.storage->has_revocation(owner.uid, kParent, Crypto::hash_block(x1)));
+    EXPECT_FALSE(t.keys.in_force(thief.certificate(x1), *t.storage));
+
+    EXPECT_EQ(t.take(owner, owner.cert(q2), limits), Admission::stored);
+    EXPECT_FALSE(t.storage->has_revocation(owner.uid, kParent, Crypto::hash_block(x1)));
+    EXPECT_EQ(t.storage->revocations_in(owner.uid), 3u);
+    EXPECT_TRUE(t.keys.in_force(owner.certificate(q2), *t.storage));
 }
