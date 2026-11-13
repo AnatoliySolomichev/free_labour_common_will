@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <map>
+#include <set>
 #include <thread>
 
 using namespace aggregator;
@@ -1142,4 +1143,87 @@ TEST(BranchKeys, ABranchIsNotOlderThanItsBirth) {
     kp.births.pop_back();
     EXPECT_EQ(KeyPathCert::verify(kp), a.uid);
     EXPECT_EQ(KeyPathCert::node(kp), (kLeaf - 1) / 2);
+}
+
+// Дерево цепи по путям (sync.md §10.11.7): каждый узел ниже корня со своим
+// рождением, один раз; второе рождение на месте — после первого; чужой цепи
+// здесь нет. Так хозяин видит узел, рождённый украденным ключом родителя.
+TEST(BranchKeys, BirthsListEveryNodeThePathsCarry) {
+    Chain           owner("births");
+    Chain           thief(owner, "births_thief");
+    Chain           other("births_other");
+    const NodeIndex child = kLeaf + 1;                     // свободное место у родителя
+    const KeyPath   tp    = thief.give_birth(child, Crypto::generate_keypair());   // вор — первым
+    const KeyPath   dp    = owner.give_birth(child, Crypto::generate_keypair());   // хозяин — вторым
+
+    BranchKeys keys;
+    EXPECT_TRUE(keys.births(owner.uid).empty());
+    keys.learn_path(owner.path());
+    keys.learn_path(other.path());
+    auto births = keys.births(owner.uid);
+    ASSERT_EQ(births.size(), 31u);                         // все узлы пути, кроме корня
+    for (const auto& b : births)
+        EXPECT_EQ(b.birth, owner.storage->get_node(owner.uid, b.node).birth) << b.node;
+
+    keys.learn_path(tp);
+    keys.learn_path(dp);
+    births = keys.births(owner.uid);
+    EXPECT_EQ(births.size(), 33u);                         // 31 общих и два рождения на месте
+    std::set<std::pair<NodeIndex, std::array<uint8_t, 32>>> once;
+    for (const auto& b : births) {
+        EXPECT_NE(b.node, 0u);
+        EXPECT_TRUE(once.insert({b.node, b.birth.hash.bytes}).second) << "дважды: " << b.node;
+    }
+    std::map<NodeIndex, std::vector<BirthRef>> at;
+    for (const auto& b : births) at[b.node].push_back(b.birth);
+    ASSERT_EQ(at[child].size(), 2u);                       // в порядке прихода
+    EXPECT_EQ(at[child][0].hash, Crypto::hash_block(tp.births.back()));
+    EXPECT_EQ(at[child][1].hash, Crypto::hash_block(dp.births.back()));
+    EXPECT_EQ(keys.births(other.uid).size(), 31u);
+}
+
+// Последний блок каждой ветки цепи (sync.md §10.11.7): по нему хозяин видит
+// блоки после своего последнего — с пропуском номеров тоже; чужой цепи нет.
+TEST(AggregatorStorage, BranchTipsAreTheLastBlockOfEachBranch) {
+    Chain      owner("tips");
+    Chain      other("tips_other");
+    const auto db = std::filesystem::temp_directory_path() / "bc_branch_keys_tips_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        EXPECT_TRUE(storage.branch_tips(owner.uid).empty());
+        const auto put_all = [&](Chain& c) {
+            for (NodeIndex idx : path_indices(kLeaf)) {
+                const auto tip = c.storage->branch_tip_index(c.uid, idx);
+                if (!tip) continue;
+                for (BlockIndex i = 0; i <= *tip; ++i) storage.add_block(c.storage->get_block({c.uid, idx, i}));
+            }
+        };
+        const Block w1 = owner.write(owner.keys.at(kLeaf));
+        const Block w2 = owner.write(owner.keys.at(kLeaf));
+        put_all(owner);
+        put_all(other);
+        auto tips = storage.branch_tips(owner.uid);
+        ASSERT_EQ(tips.size(), 32u);                       // рождения в ветках предков и лист
+        for (const auto& t : tips) {
+            const auto mine = owner.storage->branch_tip_index(owner.uid, t.node);
+            ASSERT_TRUE(mine.has_value()) << t.node;
+            EXPECT_EQ(t.index, *mine) << t.node;
+            EXPECT_EQ(t.hash, Crypto::hash_block(owner.storage->get_block({owner.uid, t.node, t.index})));
+        }
+        EXPECT_EQ(tips.back().node, kLeaf);
+        EXPECT_EQ(tips.back().hash, Crypto::hash_block(w2));
+
+        // Блок вора через пропуск номеров — он и последний.
+        const Block far = owner.craft(10, Crypto::hash_block(w2), BlockType::DATA, {0x80},
+                                      owner.keys.at(kLeaf));
+        storage.add_block(far);
+        tips = storage.branch_tips(owner.uid);
+        EXPECT_EQ(tips.back().node, kLeaf);
+        EXPECT_EQ(tips.back().index, 10u);
+        EXPECT_EQ(tips.back().hash, Crypto::hash_block(far));
+        EXPECT_EQ(storage.branch_tips(other.uid).size(), 31u);   // её лист пуст
+        (void)w1;
+    }
+    std::filesystem::remove_all(db);
 }

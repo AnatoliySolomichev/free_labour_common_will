@@ -59,7 +59,7 @@ chmod +x "$work/fake-bin/docker"
 "$BC" --data-dir "$work/me2" native-install --via "$VIA" --docker dev-1 >"$work/install-host.sh" 2>/dev/null
 HOME="$work/host-home" PATH="$work/fake-bin:$PATH" sh "$work/install-host.sh" | sed 's/^/   /'
 # Хост — как его запускает Firefox на хосте участника (extension.md §5.1).
-PATH="$work/fake-bin:$PATH" python3 "$here/host_test.py" "$BC" "$work/me2" "$VIA" \
+PATH="$work/fake-bin:$PATH" python3 "$here/host_test.py" "$BC" "$work/me2" "$VIA" --theft \
     "$work/host-home/.config/chromium/NativeMessagingHosts/org.free_labour.bc.json" \
     "$work/host-home/.mozilla/native-messaging-hosts/org.free_labour.bc.json"
 
@@ -82,7 +82,7 @@ if [[ "${BROWSER:-auto}" != "no" ]] && command -v firefox >/dev/null && command 
     "$BC" --data-dir "$work/me3" identity create >/dev/null 2>&1
     HOME="$work/ff-home" "$BC" --data-dir "$work/me3" native-install --via "$VIA" --browser firefox \
         | sed 's/^/   /'
-    python3 "$here/firefox_test.py" "$xpi" "$work/ff-home" "$BC" "$work/me3"
+    python3 "$here/firefox_test.py" "$xpi" "$work/ff-home" "$BC" "$work/me3" "$VIA"
 else
     echo "── расширение в Firefox: пропущено (нет Firefox или geckodriver) ──"
 fi

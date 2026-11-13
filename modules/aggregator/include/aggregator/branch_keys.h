@@ -93,6 +93,17 @@ public:
     // revocation); without it the block's number against the line's decides.
     Verdict check(const Block& b, const AggregatorStorage* storage = nullptr) const;
 
+    // The births the chain's key paths carry (sync.md §10.11.7): every node
+    // below the root on every path kept, with the BIRTH block that made it in
+    // the parent's branch — each birth once, by node, a place's births in the
+    // order they came. What the owner holds against their own tree: a birth
+    // they did not make is a stolen parent key's.
+    struct Birth {
+        NodeIndex node = 0;
+        BirthRef  birth;
+    };
+    std::vector<Birth> births(const UserId& chain) const;
+
     // The branch's path with every key change known — what a reader checks the
     // branch's blocks by: the one in force at its place, or the first if none
     // stands; nullopt when no path has come.

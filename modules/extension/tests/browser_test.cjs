@@ -1,6 +1,7 @@
 // Расширение bc в настоящем Chromium (extension.md §6): окно на странице ролика
-// и товара — лайк, комментарий, отзыв — через хост native messaging в bc; и
-// слова окна, когда с хостом что-то не так.
+// и товара — лайк, комментарий, отзыв — через хост native messaging в bc; полоса
+// предупреждений, когда в своей цепи чужое (sync.md §10.11.7); и слова окна,
+// когда с хостом что-то не так.
 //
 // Запуск (обычно из host-e2e.sh):
 //   node browser_test.cjs КАТАЛОГ_РАСШИРЕНИЯ ПРОФИЛЬ BC КАТАЛОГ_ДАННЫХ URL_АГРЕГАТОРА
@@ -11,7 +12,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const [extDir, profile, bc, data] = process.argv.slice(2);
+const [extDir, profile, bc, data, via] = process.argv.slice(2);
 const EXT_ID = 'dmmadjknblhkhcfhjblkaikanclebljf';   // из key в manifest.json
 const BROWSER_LEAF = '2147483648';
 const VIDEO = 'https://www.youtube.com/watch?v=M7lc1UVf-VE&t=42s';
@@ -103,6 +104,19 @@ async function hostErrors(page, popup) {
     check('отзыв в картине товара', (await page.textContent('#summary')).startsWith('отзывов: 1 · медиана 4★'),
           true);
     if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-shop.png`, fullPage: true });
+
+    // Вор с копией устройства пишет в ветку браузера: окно говорит об этом, как
+    // только открывается, — до того, как хозяин что-то запишет.
+    check('пока чужого нет — полосы нет', await page.isHidden('#warnings'), true);
+    const thief = `${data}-thief`;
+    fs.cpSync(data, thief, { recursive: true });
+    execFileSync(bc, ['--data-dir', thief, 'social', 'like', 'https://example.org/thief',
+                      '--leaf', BROWSER_LEAF, '--via', via], { stdio: 'ignore' });
+    await page.goto(popup(VIDEO));
+    await page.waitForSelector('#warnings:not([hidden])', { timeout: 20000 });
+    check('окно говорит о чужих блоках ветки браузера',
+          (await page.textContent('#warnings')).includes(`у ветки ${BROWSER_LEAF} блоки после`), true);
+    if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-warning.png`, fullPage: true });
 
     await hostErrors(page, popup);
   } finally {

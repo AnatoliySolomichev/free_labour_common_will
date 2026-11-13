@@ -5,6 +5,7 @@
 #include <blockchain/serializer.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 namespace aggregator {
@@ -439,6 +440,25 @@ void BranchKeys::forget_revocation(const RevocationCertificate& cert) {
                   }),
                   records.end());
     if (records.empty()) revocations_.erase(it);
+}
+
+std::vector<BranchKeys::Birth> BranchKeys::births(const UserId& chain) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<Birth>                                              out;
+    std::set<std::pair<NodeIndex, std::array<uint8_t, 32>>>        seen;
+    for (auto it = branches_.lower_bound({chain, 0});
+         it != branches_.end() && it->first.first == chain; ++it)
+        for (const Branch& br : it->second) {
+            std::vector<Node> nodes;
+            try { nodes = KeyPathCert::nodes(br.path); }   // checked when it came
+            catch (const std::exception&) { continue; }
+            for (const Node& n : nodes)
+                if (!n.is_root() && seen.insert({n.index, n.birth.hash.bytes}).second)
+                    out.push_back({n.index, n.birth});
+        }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const Birth& a, const Birth& b) { return a.node < b.node; });
+    return out;
 }
 
 std::optional<KeyPath> BranchKeys::path(const UserId& chain, NodeIndex node,

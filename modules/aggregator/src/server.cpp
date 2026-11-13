@@ -767,6 +767,44 @@ void AggregatorServer::setup_routes() {
         res.set_content(body, "application/json");
     });
 
+    // The chain's tree as its key paths make it (sync.md §10.11.7): each node
+    // below the root with the BIRTH block that made it, a place's births in the
+    // order they came. The owner holds it against their own tree: a birth they
+    // did not make is a stolen parent key's. The birth itself — GET
+    // /sync/block/<hash>.
+    svr.Get("/nodes/:chain", [&](const httplib::Request& req, httplib::Response& res) {
+        auto ch = hex_to_hash(req.path_params.at("chain"));
+        if (!ch) { res.status = 400; return; }
+        UserId chain{};
+        chain.bytes = ch->bytes;
+        std::string body = "{\"nodes\":[";
+        const auto births = keys_.births(chain);
+        for (std::size_t i = 0; i < births.size(); ++i)
+            body += std::string(i ? "," : "") + "{\"node\":" + std::to_string(births[i].node)
+                  + ",\"index\":" + std::to_string(births[i].birth.index)
+                  + ",\"birth\":\"" + to_hex(births[i].birth.hash.bytes) + "\"}";
+        body += "]}";
+        res.set_content(body, "application/json");
+    });
+
+    // The last block in place of each branch of the chain (sync.md §10.11.7):
+    // the owner holds it against their own branches — blocks past their last
+    // one, or another block on its number, were not written on their device.
+    svr.Get("/tips/:chain", [&](const httplib::Request& req, httplib::Response& res) {
+        auto ch = hex_to_hash(req.path_params.at("chain"));
+        if (!ch) { res.status = 400; return; }
+        UserId chain{};
+        chain.bytes = ch->bytes;
+        std::string body = "{\"tips\":[";
+        const auto tips = storage_.branch_tips(chain);
+        for (std::size_t i = 0; i < tips.size(); ++i)
+            body += std::string(i ? "," : "") + "{\"node\":" + std::to_string(tips[i].node)
+                  + ",\"index\":" + std::to_string(tips[i].index)
+                  + ",\"hash\":\"" + to_hex(tips[i].hash.bytes) + "\"}";
+        body += "]}";
+        res.set_content(body, "application/json");
+    });
+
     svr.Get("/revocations/:chain", [&](const httplib::Request& req, httplib::Response& res) {
         auto ch = hex_to_hash(req.path_params.at("chain"));
         if (!ch) { res.status = 400; return; }

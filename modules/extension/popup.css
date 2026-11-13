@@ -6,10 +6,14 @@
   --line: #e4e4e8;
   --accent: #2f6fde;
   --error: #b3261e;
+  --warn-bg: #fff4e0;
+  --warn-fg: #6b4300;
+  --warn-line: #f0c36d;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #1e1f22; --fg: #ececf0; --muted: #a0a0a8; --line: #34353a; --accent: #7aa7ff; --error: #ff8a80; }
+  :root { --bg: #1e1f22; --fg: #ececf0; --muted: #a0a0a8; --line: #34353a; --accent: #7aa7ff; --error: #ff8a80;
+          --warn-bg: #3a2d12; --warn-fg: #ffd796; --warn-line: #7a5a1e; }
 }
 * { box-sizing: border-box; }
 body {
@@ -24,6 +28,18 @@ header { margin-bottom: 8px; }
 .key { font-weight: 600; word-break: break-all; }
 .muted { color: var(--muted); font-size: 12px; }
 .error { color: var(--error); }
+/* Что на агрегаторе в вашей цепи написано не на этом устройстве (sync.md §10.11.7). */
+.warnings {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  word-break: break-word;
+}
+.warnings li + li { margin-top: 6px; }
 .line { margin: 6px 0; }
 h2 { font-size: 13px; margin: 12px 0 4px; }
 .actions { display: flex; gap: 6px; margin: 6px 0; }

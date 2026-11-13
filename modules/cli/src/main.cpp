@@ -6276,6 +6276,8 @@ static std::string trimmed(std::string s) {
 }
 
 // Один запрос окна расширения (extension.md §4) → ответ.
+static int cmd_keys_check(const fs::path& data_dir, int argc, char** argv);
+
 static std::string handle_native(const fs::path& data_dir, const std::string& via,
                                  const std::string& body) {
     namespace js = records::json;
@@ -6335,6 +6337,10 @@ static std::string handle_native(const fs::path& data_dir, const std::string& vi
         for (const char* k : {"from", "to", "speed"})
             if (const auto v = jstr(o, k); !v.empty()) add({std::string("--") + k, v});
         if (flag("now")) add({"--now"});
+    } else if (cmd == "check") {
+        fn    = cmd_keys_check;
+        reads = true;
+        add({"keys", "check", "--json", "--via", via});
     } else if (cmd == "views.publish") {
         fn = cmd_social;
         add({"social", "views", "publish"});
@@ -7679,23 +7685,37 @@ static std::optional<Block> find_block(Context& ctx, const std::string& via, con
 // and asks once for the branch's key path: it is published from the nodes this
 // device holds — its own, or a partner's that a merge brought — and the block
 // goes again.
-// What the owner did not write, lying on the aggregator: forks of this chain's
-// branches — two blocks on one number, which a stolen key leaves behind
-// (blockchain.md §6.7 rule 13) — and records about its nodes that are not on
-// this device, written by a stolen ancestor key (rule 10). The owner hears of
-// them on any upload, not only when an upload of theirs collides, until a
-// record of theirs settles it: a branch whose key they revoked is not told of,
-// nor a record their own record already cuts. Once per chain and aggregator
-// in a run.
-static void warn_own_chain(const IStorage& storage, const std::string& via, const UserId& chain) {
-    static std::set<std::string> looked;
-    if (!looked.insert(via + "|" + to_hex(chain.bytes)).second) return;
+// What the owner did not write, lying on the aggregator (sync.md §10.11.7):
+//  - forks of this chain's branches — two blocks on one number, which a
+//    stolen key leaves behind (blockchain.md §6.7 rule 13);
+//  - records about its nodes that are not on this device, written by a stolen
+//    ancestor key (rule 10);
+//  - births in its tree that are not on this device: a node a stolen parent
+//    key made at a free place, or a second one at a place of the owner's
+//    (rule 6).
+//  - blocks of its branches that are not on this device: past the device's
+//    last one, or another on its number — a stolen key writing on in a branch
+//    the owner seldom writes to (rule 12).
+// Until a record of the owner's settles it: a branch whose key they revoked is
+// not told of, nor a record or a birth their own record already cuts. What a
+// record or a birth claims is checked here first — by its certificate, or by
+// the parent's key as this device knows it — so a lying aggregator cannot
+// frighten the owner. Each line names the key to look at; one line per key.
+static std::optional<std::vector<std::string>> own_chain_warnings(const IStorage& storage,
+                                                                  const std::string& via,
+                                                                  const UserId& chain) {
+    std::vector<std::string> out;
+    bool                     answered = false;   // nullopt when the aggregator said nothing
     const Validator     validator(storage);
-    std::set<NodeIndex> told;   // one word per branch
+    std::set<NodeIndex> told;   // one word per key
+    httplib::Client cli(via);
+    cli.set_connection_timeout(5);
+    const auto look = [&](NodeIndex node) {
+        return " Посмотрите: bc revoke blocks --node " + std::to_string(node) + " --via " + via;
+    };
     try {
-        httplib::Client cli(via);
-        cli.set_connection_timeout(5);
         const auto res = cli.Get("/forks/" + to_hex(chain.bytes));
+        answered = answered || (res && res->status == 200);
         const auto v   = res && res->status == 200 ? records::json::Reader(res->body).read()
                                                    : records::json::Value{};
         const auto* arr = v.is_object() ? records::json::find(v.object, "forks") : nullptr;
@@ -7708,15 +7728,15 @@ static void warn_own_chain(const IStorage& storage, const std::string& via, cons
             if (!storage.branch_tip_index(chain, node).has_value()) continue;    // not a branch here
             if (validator.effective_revocation(chain, node).has_value()) continue; // handled already
             if (!told.insert(node).second) continue;
-            std::cerr << "внимание: на " << via << " у ветки " << node << " на №"
-                      << static_cast<BlockIndex>(i->number)
-                      << " два разных блока — так бывает, когда ключ ветки украден. "
-                         "Посмотрите: bc revoke blocks --node " << node << " --via " << via
-                      << " (blockchain.md §6.7 rule 13)\n";
+            out.push_back("внимание: на " + via + " у ветки " + std::to_string(node) + " на №" +
+                          std::to_string(static_cast<BlockIndex>(i->number)) +
+                          " два разных блока — так бывает, когда ключ ветки украден." + look(node) +
+                          " (blockchain.md §6.7 rule 13)");
         }
     } catch (const std::exception&) {}
     try {
         const auto certs = fetch_revocation_certs(chain, via);
+        answered = answered || certs.has_value();
         if (certs) for (const auto& cert : *certs) {
             const BlockAddress& at = cert.block.address;
             if (!storage.branch_tip_index(chain, at.node_index).has_value()) continue; // not ours
@@ -7725,18 +7745,158 @@ static void warn_own_chain(const IStorage& storage, const std::string& via, cons
                 continue;                                         // written here
             if (!validator.owners_block(cert.block)) continue;    // cut by a record of ours
             if (!told.insert(at.node_index).second) continue;
-            std::cerr << "внимание: на " << via << " лежит запись ключа узла " << at.node_index
-                      << " об узле " << RevocationCert::payload(cert).revoked_node_index
-                      << ", которой нет на этом устройстве. ";
+            std::string line = "внимание: на " + via + " лежит запись ключа узла " +
+                               std::to_string(at.node_index) + " об узле " +
+                               std::to_string(RevocationCert::payload(cert).revoked_node_index) +
+                               ", которой нет на этом устройстве. ";
             if (at.node_index == 0)
-                std::cerr << "Если её писали не вы, украден ключ корня, а его отозвать некому "
-                             "(blockchain.md §11.5)\n";
+                line += "Если её писали не вы, украден ключ корня, а его отозвать некому "
+                        "(blockchain.md §11.5)";
             else
-                std::cerr << "Если её писали не вы, ключ узла " << at.node_index
-                          << " украден. Посмотрите: bc revoke blocks --node " << at.node_index
-                          << " --via " << via << " (blockchain.md §6.7 rule 10)\n";
+                line += "Если её писали не вы, ключ узла " + std::to_string(at.node_index) +
+                        " украден." + look(at.node_index) + " (blockchain.md §6.7 rule 10)";
+            out.push_back(line);
         }
     } catch (const std::exception&) {}
+    try {
+        const auto res = cli.Get("/nodes/" + to_hex(chain.bytes));
+        answered = answered || (res && res->status == 200);
+        const auto v   = res && res->status == 200 ? records::json::Reader(res->body).read()
+                                                   : records::json::Value{};
+        const auto* arr = v.is_object() ? records::json::find(v.object, "nodes") : nullptr;
+        if (arr && arr->is_array()) for (const auto& e : arr->array) {
+            if (!e.is_object()) continue;
+            const auto* n = records::json::find(e.object, "node");
+            const auto* i = records::json::find(e.object, "index");
+            const auto* h = records::json::find(e.object, "birth");
+            if (!n || !n->is_number() || !i || !i->is_number() || !h || !h->is_string()) continue;
+            const auto node = static_cast<NodeIndex>(n->number);
+            Hash hash{};
+            if (node == 0 || !from_hex(h->string, hash.bytes.data(), hash.bytes.size())) continue;
+            if (storage.has_node(chain, node) && storage.get_node(chain, node).birth.hash == hash)
+                continue;                                         // born here
+            const NodeIndex parent = (node - 1) / 2;
+            if (!storage.has_node(chain, parent)) continue;       // under a birth told of already
+            if (told.count(parent)) continue;
+            // The birth itself, by its hash, signed by the parent's key as known here.
+            const auto blk = cli.Get("/sync/block/" + h->string);
+            if (!blk || blk->status != 200) continue;
+            const Block birth = Serializer::decode_block(
+                reinterpret_cast<const uint8_t*>(blk->body.data()), blk->body.size());
+            if (!(Crypto::hash_block(birth) == hash) || birth.type != BlockType::BIRTH ||
+                !(birth.address.user_id == chain) || birth.address.node_index != parent ||
+                birth.address.block_index != static_cast<BlockIndex>(i->number))
+                continue;
+            if (!block_signed_by(birth, validator.key_at(chain, parent, birth.address.block_index)))
+                continue;                                         // not the parent's key here
+            if (!validator.owners_block(birth)) continue;         // cut by a record of ours
+            told.insert(parent);
+            std::string line = "внимание: на " + via + " в вашем дереве узел " + std::to_string(node) +
+                               ", рождённый ключом " +
+                               (parent == 0 ? std::string("корня") : "узла " + std::to_string(parent)) +
+                               ", которого нет на этом устройстве. ";
+            if (parent == 0)
+                line += "Если его заводили не вы, украден ключ корня, а его отозвать некому "
+                        "(blockchain.md §11.5)";
+            else
+                line += "Если его заводили не вы, ключ узла " + std::to_string(parent) +
+                        " украден." + look(parent) + " (blockchain.md §6.7 rule 6)";
+            out.push_back(line);
+        }
+    } catch (const std::exception&) {}
+    // Blocks of the owner's branches that this device did not write: past its
+    // last block, or another on its number, with no fork to tell of it — a
+    // stolen key writing on in a branch the owner seldom writes to.
+    try {
+        const auto res = cli.Get("/tips/" + to_hex(chain.bytes));
+        answered = answered || (res && res->status == 200);
+        const auto v   = res && res->status == 200 ? records::json::Reader(res->body).read()
+                                                   : records::json::Value{};
+        const auto* arr = v.is_object() ? records::json::find(v.object, "tips") : nullptr;
+        if (arr && arr->is_array()) for (const auto& e : arr->array) {
+            if (!e.is_object()) continue;
+            const auto* n = records::json::find(e.object, "node");
+            const auto* i = records::json::find(e.object, "index");
+            const auto* h = records::json::find(e.object, "hash");
+            if (!n || !n->is_number() || !i || !i->is_number() || !h || !h->is_string()) continue;
+            const auto node  = static_cast<NodeIndex>(n->number);
+            const auto index = static_cast<BlockIndex>(i->number);
+            Hash hash{};
+            if (!from_hex(h->string, hash.bytes.data(), hash.bytes.size())) continue;
+            if (!storage.has_node(chain, node) || told.count(node)) continue;  // not ours, or told of
+            if (validator.effective_revocation(chain, node).has_value()) continue; // handled already
+            const auto mine = storage.branch_tip_index(chain, node);
+            const BlockAddress at{chain, node, index};
+            std::string what;
+            if (!mine)
+                what = "блоки, которых нет на этом устройстве, — последний №" + std::to_string(index) +
+                       ". Если их писали не вы";
+            else if (index > *mine)
+                what = "блоки после №" + std::to_string(*mine) +
+                       ", которых нет на этом устройстве, — последний №" + std::to_string(index) +
+                       ". Если их писали не вы";
+            else if (!storage.has_block(at) || !(Crypto::hash_block(storage.get_block(at)) == hash))
+                what = "на №" + std::to_string(index) + " блок, которого нет на этом устройстве"
+                       ". Если его писали не вы";
+            else
+                continue;
+            told.insert(node);
+            out.push_back("внимание: на " + via + " у ветки " + std::to_string(node) + " " + what +
+                          ", ключ ветки украден." + look(node) + " (blockchain.md §6.7 rule 12)");
+        }
+    } catch (const std::exception&) {}
+    if (!answered) return std::nullopt;
+    return out;
+}
+
+// Whether this run has not looked at this chain on this aggregator yet — and
+// from now on it has.
+static bool first_look(const std::string& via, const UserId& chain) {
+    static std::set<std::string> looked;
+    return looked.insert(via + "|" + to_hex(chain.bytes)).second;
+}
+
+// The owner hears of it on any upload, not only when an upload of theirs
+// collides: once per chain and aggregator in a run.
+static void warn_own_chain(const IStorage& storage, const std::string& via, const UserId& chain) {
+    if (!first_look(via, chain)) return;
+    if (const auto lines = own_chain_warnings(storage, via, chain))
+        for (const auto& line : *lines) std::cerr << line << "\n";
+}
+
+// bc keys check --via URL [--json] — what lies on the aggregator in this chain
+// that this device did not write (sync.md §10.11.7): the check every upload
+// makes, asked for on its own. --json — for the browser's window, which asks
+// when it opens (extension.md §3).
+static int cmd_keys_check(const fs::path& data_dir, int argc, char** argv) {
+    const auto via = flag_val(argc, argv, "--via");
+    if (via.empty()) {
+        std::cerr << "Usage: bc keys check --via URL [--json]\n";
+        return 1;
+    }
+    if (!has_identity(data_dir)) {
+        std::cerr << "Identity not found — run: bc identity create\n";
+        return 1;
+    }
+    const LmdbStorage storage(data_dir / "db");
+    const UserId      chain = load_user_id(data_dir);
+    first_look(via, chain);   // an upload in this run need not ask again
+    const auto lines = own_chain_warnings(storage, via, chain);
+    if (!lines) {
+        std::cerr << "агрегатор " << via << " не ответил\n";
+        return 1;
+    }
+    if (flag_present(argc, argv, "--json")) {
+        std::string body = "{\"warnings\":[";
+        for (std::size_t i = 0; i < lines->size(); ++i)
+            body += std::string(i ? "," : "") + "\"" + json_esc((*lines)[i]) + "\"";
+        std::cout << body << "]}\n";
+        return 0;
+    }
+    if (lines->empty())
+        std::cout << "на " << via << " в вашей цепи нет ничего, что написано не на этом устройстве\n";
+    for (const auto& line : *lines) std::cout << line << "\n";
+    return 0;
 }
 
 static int send_block(const IStorage& storage, const std::string& via, const Block& block,
@@ -11457,6 +11617,10 @@ Keys and the safe (blockchain.md §4.5) — key files are the owner's alone (600
                                        FILE away from the device
   keys restore --safe FILE         Bring the safe's keys back onto the device
   keys list [--safe FILE]          Where each key lies: device, safe, revoked
+  keys check --via URL [--json]    What lies on the aggregator in this chain that this
+                                       device did not write: forks of its branches,
+                                       records about its nodes, births in its tree
+                                       (sync.md §10.11.7); every upload checks it too
   --safe FILE                      Commands that need a key from the safe take it:
                                        revoke create, branch init, native-install
   --passphrase-file FILE           The safe's passphrase from a file; or set
@@ -11901,6 +12065,7 @@ int main(int argc, char** argv) {
         else if (cmd == "keys"      && subcmd == "safe")    return cmd_keys_safe(data_dir);
         else if (cmd == "keys"      && subcmd == "restore") return cmd_keys_restore(data_dir);
         else if (cmd == "keys"      && subcmd == "list")    return cmd_keys_list(data_dir);
+        else if (cmd == "keys"      && subcmd == "check")   return cmd_keys_check(data_dir, argc, argv);
         else if (cmd == "identity"  && subcmd == "show")    return cmd_identity_show(data_dir);
         else if (cmd == "concept"   && subcmd == "add")     return cmd_concept_add(data_dir, argc, argv);
         else if (cmd == "concept"   && subcmd == "link")    return cmd_concept_link(data_dir, argc, argv);

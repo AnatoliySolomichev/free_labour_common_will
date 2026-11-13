@@ -55,14 +55,38 @@ function channel() {
   return port;
 }
 
-// Запрос к bc; отказ bc — исключение с его словами.
+// Что на агрегаторе в вашей цепи написано не на этом устройстве (sync.md
+// §10.11.7): развилка ветки, чужая запись об отзыве, чужое рождение, чужие
+// блоки. bc говорит об этом строками «внимание: …» — в ответе на проверку,
+// когда окно открывается, и после каждой записи. Каждая строка — один раз.
+const WARNING = 'внимание:';
+const warned = new Set();
+
+function warn(lines) {
+  const list = $('warnings');
+  for (const line of lines) {
+    if (!line.startsWith(WARNING) || warned.has(line)) continue;
+    warned.add(line);
+    list.append(el('li', line));
+  }
+  list.hidden = warned.size === 0;
+}
+
+const lines = (text) => (text ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+
+// Запрос к bc; отказ bc — исключение с его словами. Предупреждения из ответа —
+// в свою полосу, а не в слова отказа.
 async function ask(cmd, fields = {}) {
   const id = ++seq;
   const reply = await new Promise((resolve) => {
     waiting.set(id, resolve);
     channel().postMessage({ id, cmd, ...fields });
   });
-  if (!reply.ok) throw new Error(reply.error || reply.text || 'bc отказал');
+  const said = lines(reply.error);
+  warn(said);
+  if (!reply.ok) {
+    throw new Error(said.filter((l) => !l.startsWith(WARNING)).join('\n') || reply.text || 'bc отказал');
+  }
   return reply;
 }
 
@@ -186,6 +210,9 @@ async function main() {
     say(e.message, true);
     return;
   }
+  // Проверка своей цепи — после картины, чтобы её не задерживать; агрегатор не
+  // ответил — промолчим: это не отказ.
+  ask('check').then((r) => warn(r.data?.warnings ?? [])).catch(() => {});
   $('like').addEventListener('click', () => act('like', {}, '👍 записано в вашу цепь'));
   $('dislike').addEventListener('click', () => act('dislike', {}, '👎 записано в вашу цепь'));
   $('unlike').addEventListener('click', () => act('unlike', {}, 'реакция снята'));

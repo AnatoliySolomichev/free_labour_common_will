@@ -91,6 +91,17 @@ public:
     // pull the evidence of forks (sync.md §7.6).
     std::vector<UserId> chains_with_forks() const;
 
+    // The last block in place of each branch of a chain, by node — what the
+    // owner holds against their own branches (sync.md §10.11.7): blocks past
+    // their last one, or another block on its number, were not written on
+    // their device.
+    struct Tip {
+        NodeIndex  node  = 0;
+        BlockIndex index = 0;
+        Hash       hash{};
+    };
+    std::vector<Tip> branch_tips(const UserId& chain) const;
+
     // The rival goes in place and the block that stood there goes aside
     // (blockchain.md §6.7 rules 9, 12): the caller found the rival the owner's and the other
     // not. Indexes follow — the hash, the payload index. False — no such rival.

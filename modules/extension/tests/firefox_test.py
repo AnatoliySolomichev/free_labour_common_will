@@ -3,13 +3,14 @@
 
 bc.xpi ставится так, как его ставит участник (extension.md §5): насовсем и без
 подписи — в Firefox ESR это разрешает xpinstall.signatures.required = false.
-Дальше окно на странице ролика и товара: лайк, комментарий, отзыв. И слова окна,
+Дальше окно на странице ролика и товара: лайк, комментарий, отзыв; полоса
+предупреждений, когда в своей цепи чужое (sync.md §10.11.7). И слова окна,
 когда с хостом что-то не так: у Firefox они не такие, как у Chromium.
 
 Firefox ведёт geckodriver по протоколу WebDriver — запросами urllib, без
 библиотек: Playwright расширения в Firefox не грузит.
 
-Запуск (обычно из host-e2e.sh): firefox_test.py BC.XPI ДОМ BC КАТАЛОГ_ДАННЫХ
+Запуск (обычно из host-e2e.sh): firefox_test.py BC.XPI ДОМ BC КАТАЛОГ_ДАННЫХ URL_АГРЕГАТОРА
 
 ДОМ — HOME для Firefox: манифест хоста он ищет только в ДОМ/.mozilla/native-messaging-hosts,
 куда его кладёт HOME=ДОМ bc native-install --browser firefox.
@@ -17,6 +18,7 @@ Firefox ведёт geckodriver по протоколу WebDriver — запро�
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -174,7 +176,7 @@ def host_errors(ff, manifest, home):
 
 
 def main():
-    xpi, home, bc, data = sys.argv[1:5]
+    xpi, home, bc, data, via = sys.argv[1:6]
     shot = os.environ.get("SHOT")
     ff = Firefox(home)
     try:
@@ -204,6 +206,20 @@ def main():
         check("отзыв в картине товара", ff.text("#summary").startswith("отзывов: 1 · медиана 4★"), True)
         if shot:
             ff.shot(f"{shot}-firefox-shop.png")
+
+        # Вор с копией устройства пишет в ветку браузера: окно говорит об этом,
+        # как только открывается, — до того, как хозяин что-то запишет.
+        check("пока чужого нет — полосы нет", ff.count("#warnings:not([hidden])"), 0)
+        thief = data + "-thief"
+        shutil.copytree(data, thief)
+        subprocess.run([bc, "--data-dir", thief, "social", "like", "https://example.org/thief",
+                        "--leaf", BROWSER_LEAF, "--via", via], capture_output=True, check=True)
+        ff.open(VIDEO, "#social")
+        ff.find("#warnings:not([hidden])")
+        check("окно говорит о чужих блоках ветки браузера",
+              f"у ветки {BROWSER_LEAF} блоки после" in ff.text("#warnings"), True)
+        if shot:
+            ff.shot(f"{shot}-firefox-warning.png")
 
         host_errors(ff, os.path.join(home, ".mozilla/native-messaging-hosts/org.free_labour.bc.json"), home)
     finally:

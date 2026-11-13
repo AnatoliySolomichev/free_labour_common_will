@@ -485,6 +485,51 @@ std::vector<AggregatorStorage::Fork> AggregatorStorage::forks(const UserId& chai
     return out;
 }
 
+std::vector<AggregatorStorage::Tip> AggregatorStorage::branch_tips(const UserId& chain) const {
+    std::vector<Tip> out;
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "branch_tips: begin");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, impl_->dbi_blk, &cur) != MDB_SUCCESS) { mdb_txn_abort(txn); return out; }
+    const auto in_chain = [&](const MDB_val& k) {
+        return k.mv_size == 40 && std::memcmp(k.mv_data, chain.bytes.data(), 32) == 0;
+    };
+    // Block keys sort chain‖node‖number: a branch's first block, then a step back
+    // from where the next branch would begin.
+    std::array<uint8_t, 40> seek{};
+    std::memcpy(seek.data(), chain.bytes.data(), 32);
+    uint64_t from = 0;
+    while (from <= 0xFFFFFFFFull) {
+        be32(seek.data() + 32, static_cast<uint32_t>(from));
+        be32(seek.data() + 36, 0);
+        MDB_val k{seek.size(), seek.data()}, v{};
+        if (mdb_cursor_get(cur, &k, &v, MDB_SET_RANGE) != MDB_SUCCESS || !in_chain(k)) break;
+        const NodeIndex node = block_key_to_address(static_cast<const uint8_t*>(k.mv_data)).node_index;
+        int rc = MDB_NOTFOUND;
+        if (node < 0xFFFFFFFFu) {
+            be32(seek.data() + 32, node + 1);
+            MDB_val next{seek.size(), seek.data()};
+            rc = mdb_cursor_get(cur, &next, &v, MDB_SET_RANGE);
+            k = next;
+        }
+        rc = rc == MDB_SUCCESS ? mdb_cursor_get(cur, &k, &v, MDB_PREV)
+                               : mdb_cursor_get(cur, &k, &v, MDB_LAST);
+        if (rc == MDB_SUCCESS && in_chain(k)) {
+            const BlockAddress last = block_key_to_address(static_cast<const uint8_t*>(k.mv_data));
+            if (last.node_index == node) {
+                try {
+                    const Block b = Serializer::decode_block(static_cast<const uint8_t*>(v.mv_data), v.mv_size);
+                    out.push_back({node, last.block_index, Crypto::hash_block(b)});
+                } catch (const std::exception&) {}
+            }
+        }
+        from = static_cast<uint64_t>(node) + 1;
+    }
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    return out;
+}
+
 std::vector<Hash> AggregatorStorage::all_block_hashes() const {
     std::vector<Hash> result;
     MDB_txn* txn;
