@@ -87,6 +87,10 @@ public:
     };
     std::vector<Fork> forks(const UserId& chain) const;
 
+    // The chains whose branches have a rival here — what a peer asks for to
+    // pull the evidence of forks (sync.md §7.6).
+    std::vector<UserId> chains_with_forks() const;
+
     // The rival goes in place and the block that stood there goes aside
     // (blockchain.md §6.7 rules 9, 12): the caller found the rival the owner's and the other
     // not. Indexes follow — the hash, the payload index. False — no such rival.

@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <tuple>
+#include <termios.h>
+#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -94,35 +96,235 @@ static std::vector<uint8_t> from_hex_vec(const std::string& s) {
     return result;
 }
 
-// ── Key store ─────────────────────────────────────────────────────────────────
-// Each .key file: 32-byte PublicKey || 64-byte SecretKey = 96 bytes.
+// ── Key store (blockchain.md §4.5) ────────────────────────────────────────────
+// keys/<idx>.key — the 32-byte public key ‖ the 64-byte secret key, readable by
+// the owner only (600), in a directory only the owner enters (700).
+// keys/<idx>.pub — the public half alone: that node's key lies in the safe.
+//
+// The safe — one file the owner keeps away from the device, sealed with a
+// passphrase (Crypto::seal): the keys of the nodes above the branches, root
+// included. A branch's own key stays on the device, so everyday signing — the
+// extension's too — needs no passphrase; a stolen device then gives away a
+// branch, which its parent revokes from the safe, and not the tree. Commands
+// that need a key from the safe take --safe FILE (`bc keys safe` moves the keys
+// there); the passphrase comes from BC_PASSPHRASE, --passphrase-file FILE or
+// the terminal.
+
+static fs::path    g_safe_path;          // --safe FILE: the command may use the safe
+static std::string g_passphrase_file;    // --passphrase-file FILE
+static bool        g_safe_batch = false; // many keys go in at once: seal once, at the end
 
 static fs::path key_path(const fs::path& data_dir, NodeIndex idx) {
     return data_dir / "keys" / (std::to_string(idx) + ".key");
 }
+static fs::path pub_path(const fs::path& data_dir, NodeIndex idx) {
+    return data_dir / "keys" / (std::to_string(idx) + ".pub");
+}
+
+// A branch's own key — a leaf's — stays on the device; the rest may go to the safe.
+static bool is_branch_key(NodeIndex idx) { return node_depth(idx) == 31; }
+
+// Owner-only files in an owner-only directory, written so from the start.
+static void write_private(const fs::path& path, const uint8_t* data, std::size_t n) {
+    fs::create_directories(path.parent_path());
+    fs::permissions(path.parent_path(), fs::perms::owner_all, fs::perm_options::replace);
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) throw std::runtime_error("cannot write " + tmp.string());
+        fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+        f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
+        if (!f) throw std::runtime_error("cannot write " + tmp.string());
+    }
+    fs::rename(tmp, path);
+}
+
+// Key files others could read are made the owner's alone (keys written before
+// 2026-11-13 were 644).
+static void harden_keys(const fs::path& data_dir) {
+    const fs::path dir = data_dir / "keys";
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return;
+    const auto others = fs::perms::group_all | fs::perms::others_all;
+    if ((fs::status(dir, ec).permissions() & others) != fs::perms::none)
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+    for (const auto& e : fs::directory_iterator(dir, ec))
+        if (e.is_regular_file(ec) && (e.status(ec).permissions() & others) != fs::perms::none)
+            fs::permissions(e.path(), fs::perms::owner_read | fs::perms::owner_write,
+                            fs::perm_options::replace, ec);
+}
+
+struct KeySafe {
+    std::map<NodeIndex, KeyPair> keys;
+};
+
+static std::vector<uint8_t> encode_safe(const KeySafe& safe) {
+    std::vector<uint8_t> out{'B', 'C', 'K', 'E', 'Y', 'S', '1', 0};
+    const auto be32 = [&](uint32_t v) {
+        for (int i = 3; i >= 0; --i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    be32(static_cast<uint32_t>(safe.keys.size()));
+    for (const auto& [idx, kp] : safe.keys) {
+        be32(idx);
+        out.insert(out.end(), kp.pub.bytes.begin(), kp.pub.bytes.end());
+        out.insert(out.end(), kp.sec.bytes.begin(), kp.sec.bytes.end());
+    }
+    return out;
+}
+
+static KeySafe decode_safe(const std::vector<uint8_t>& b) {
+    static const uint8_t mark[8] = {'B', 'C', 'K', 'E', 'Y', 'S', '1', 0};
+    if (b.size() < 12 || !std::equal(mark, mark + 8, b.begin()))
+        throw std::runtime_error("сейф: внутри не ключи");
+    const auto be32 = [&](std::size_t at) {
+        return (uint32_t(b[at]) << 24) | (uint32_t(b[at + 1]) << 16) | (uint32_t(b[at + 2]) << 8) |
+               uint32_t(b[at + 3]);
+    };
+    const uint32_t n = be32(8);
+    if (b.size() != 12 + std::size_t(n) * 100) throw std::runtime_error("сейф: повреждён");
+    KeySafe safe;
+    for (uint32_t i = 0; i < n; ++i) {
+        const std::size_t at = 12 + std::size_t(i) * 100;
+        KeyPair kp{};
+        std::copy(b.begin() + at + 4, b.begin() + at + 36, kp.pub.bytes.begin());
+        std::copy(b.begin() + at + 36, b.begin() + at + 100, kp.sec.bytes.begin());
+        safe.keys[be32(at)] = kp;
+    }
+    return safe;
+}
+
+// The passphrase: BC_PASSPHRASE, --passphrase-file, or asked on the terminal
+// without echo (twice for a new safe).
+static std::string safe_passphrase(bool fresh) {
+    if (const char* env = std::getenv("BC_PASSPHRASE"); env && *env) return env;
+    if (!g_passphrase_file.empty()) {
+        std::ifstream f(g_passphrase_file);
+        std::string line;
+        if (!f || !std::getline(f, line) || line.empty())
+            throw std::runtime_error("пароль сейфа: файл " + g_passphrase_file + " пуст или не читается");
+        return line;
+    }
+    FILE* tty = std::fopen("/dev/tty", "r+");
+    if (!tty)
+        throw std::runtime_error("пароль сейфа: нет терминала — задайте BC_PASSPHRASE "
+                                 "или --passphrase-file ФАЙЛ");
+    termios was{};
+    const bool quiet = tcgetattr(fileno(tty), &was) == 0;
+    if (quiet) {
+        termios no_echo = was;
+        no_echo.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        tcsetattr(fileno(tty), TCSAFLUSH, &no_echo);
+    }
+    const auto ask = [&](const char* prompt) {
+        std::fputs(prompt, tty);
+        std::fflush(tty);
+        char buf[512] = {};
+        std::string line = std::fgets(buf, sizeof buf, tty) ? buf : "";
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        std::fputs("\n", tty);
+        return line;
+    };
+    std::string pass = ask(fresh ? "Новый пароль сейфа: " : "Пароль сейфа: ");
+    const std::string again = fresh ? ask("Ещё раз: ") : pass;
+    if (quiet) tcsetattr(fileno(tty), TCSAFLUSH, &was);
+    std::fclose(tty);
+    if (pass.empty()) throw std::runtime_error("пароль сейфа пуст");
+    if (pass != again) throw std::runtime_error("пароли не совпали");
+    return pass;
+}
+
+// The safe this command was given, opened once; a new one if the file is not there yet.
+static KeySafe& opened_safe(std::string* pass_out = nullptr) {
+    static std::optional<KeySafe> safe;
+    static std::string            pass;
+    if (!safe) {
+        if (g_safe_path.empty()) throw std::runtime_error("сейф не задан: добавьте --safe ФАЙЛ");
+        if (fs::exists(g_safe_path)) {
+            std::ifstream f(g_safe_path, std::ios::binary);
+            const std::vector<uint8_t> sealed((std::istreambuf_iterator<char>(f)),
+                                              std::istreambuf_iterator<char>());
+            pass = safe_passphrase(false);
+            try {
+                safe = decode_safe(Crypto::open_sealed(sealed, pass));
+            } catch (const CryptoError&) {
+                throw std::runtime_error("сейф " + g_safe_path.string() +
+                                         " не открылся: неверный пароль, или файл изменён");
+            }
+        } else {
+            pass = safe_passphrase(true);
+            safe = KeySafe{};
+        }
+    }
+    if (pass_out) *pass_out = pass;
+    return *safe;
+}
+
+static void write_safe() {
+    std::string pass;
+    const KeySafe& safe   = opened_safe(&pass);
+    const auto     sealed = Crypto::seal(encode_safe(safe), pass);
+    write_private(g_safe_path, sealed.data(), sealed.size());
+}
 
 static void save_keypair(const fs::path& data_dir, NodeIndex idx, const KeyPair& kp) {
-    fs::create_directories(data_dir / "keys");
-    std::ofstream f(key_path(data_dir, idx), std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("cannot write key file for node " + std::to_string(idx));
-    f.write(reinterpret_cast<const char*>(kp.pub.bytes.data()), 32);
-    f.write(reinterpret_cast<const char*>(kp.sec.bytes.data()), 64);
+    if (!g_safe_path.empty() && !is_branch_key(idx)) {
+        // A key above the branches goes to the safe; its public half stays here.
+        opened_safe().keys[idx] = kp;
+        if (!g_safe_batch) write_safe();
+        write_private(pub_path(data_dir, idx), kp.pub.bytes.data(), 32);
+        std::error_code ec;
+        fs::remove(key_path(data_dir, idx), ec);
+        return;
+    }
+    uint8_t both[96];
+    std::copy(kp.pub.bytes.begin(), kp.pub.bytes.end(), both);
+    std::copy(kp.sec.bytes.begin(), kp.sec.bytes.end(), both + 32);
+    write_private(key_path(data_dir, idx), both, sizeof both);
+    std::error_code ec;
+    fs::remove(pub_path(data_dir, idx), ec);
 }
 
 static KeyPair load_keypair(const fs::path& data_dir, NodeIndex idx) {
     std::ifstream f(key_path(data_dir, idx), std::ios::binary);
-    if (!f) throw std::runtime_error(
-        "key not found for node " + std::to_string(idx) +
-        " — run: bc identity create");
-    KeyPair kp{};
-    f.read(reinterpret_cast<char*>(kp.pub.bytes.data()), 32);
-    f.read(reinterpret_cast<char*>(kp.sec.bytes.data()), 64);
-    if (!f) throw std::runtime_error("key file truncated for node " + std::to_string(idx));
-    return kp;
+    if (f) {
+        KeyPair kp{};
+        f.read(reinterpret_cast<char*>(kp.pub.bytes.data()), 32);
+        f.read(reinterpret_cast<char*>(kp.sec.bytes.data()), 64);
+        if (!f) throw std::runtime_error("key file truncated for node " + std::to_string(idx));
+        return kp;
+    }
+    if (!g_safe_path.empty()) {
+        const auto& safe = opened_safe();
+        if (const auto it = safe.keys.find(idx); it != safe.keys.end()) return it->second;
+        throw std::runtime_error("ключа узла " + std::to_string(idx) + " нет ни на устройстве, ни в сейфе " +
+                                 g_safe_path.string());
+    }
+    if (fs::exists(pub_path(data_dir, idx)))
+        throw std::runtime_error("ключ узла " + std::to_string(idx) +
+                                 " лежит в сейфе — добавьте --safe ФАЙЛ (blockchain.md §4.5)");
+    throw std::runtime_error("key not found for node " + std::to_string(idx) +
+                             " — run: bc identity create");
+}
+
+// A node's public key: from its key file, or the public half its safe left here.
+static PublicKey public_key_of(const fs::path& data_dir, NodeIndex idx) {
+    PublicKey pub{};
+    for (const fs::path& p : {key_path(data_dir, idx), pub_path(data_dir, idx)}) {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) continue;
+        f.read(reinterpret_cast<char*>(pub.bytes.data()), 32);
+        if (f) return pub;
+    }
+    throw std::runtime_error("key not found for node " + std::to_string(idx) +
+                             " — run: bc identity create");
+}
+
+static bool has_identity(const fs::path& data_dir) {
+    return fs::exists(key_path(data_dir, 0)) || fs::exists(pub_path(data_dir, 0));
 }
 
 static UserId load_user_id(const fs::path& data_dir) {
-    return load_keypair(data_dir, 0).pub;
+    return public_key_of(data_dir, 0);
 }
 
 // ── Argument helpers ──────────────────────────────────────────────────────────
@@ -139,7 +341,7 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--to", "--units", "--origin", "--pledge", "--executor", "--expires",
     "--acceptance", "--coef", "--k", "--with", "--to-node",
     "--node", "--ancestor", "--out", "--cert", "--hex", "--last-good",
-    "--skill", "--need", "--search",
+    "--skill", "--need", "--search", "--safe", "--passphrase-file",
     "--tool", "--cost", "--life", "--days", "--serial", "--desc", "--note", "--paid",
     "--material", "--unit", "--qty",
     "--buyback-to", "--buyback-days", "--buyback-until", "--buyback-of",
@@ -500,25 +702,16 @@ struct RevFetchResult {
     std::set<NodeIndex> touched;   // revoked nodes seen in imported certificates
 };
 
-// Pull the chain's revocation certificates from the warehouse, verify each
-// autonomously (the warehouse is untrusted) and import the good ones: path
-// nodes + the REVOCATION block (external) feed the local revocation index.
-// Another birth at a known place, another record on a known number — a fork
-// of the tree or of the author's branch — is kept beside the first, not
-// dropped (sync.md §10.11.3): which one counts is the owner's line to say. The
-// births and key changes of each path come along — a birth is how a reader
-// tells which of two stands. Of the reader's own chain no node is taken: its
-// tree is its own (`own`).
-static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
-                                               const UserId& chain,
-                                               const std::string& via,
-                                               const UserId* own = nullptr) {
-    RevFetchResult r{};
+// The chain's certificates on the warehouse, each decoded and verified on its
+// own — the warehouse is untrusted (blockchain.md §6.7 rule 8). nullopt — the
+// aggregator did not answer. What does not decode, verify or belong to the
+// chain is counted in `rejected`.
+static std::optional<std::vector<RevocationCertificate>>
+fetch_revocation_certs(const UserId& chain, const std::string& via, std::size_t* rejected = nullptr) {
     httplib::Client cli(via);  // scheme-aware: plain host:port, http:// or https://
     cli.set_connection_timeout(5);
     const auto res = cli.Get("/revocations/" + to_hex(chain.bytes));
-    if (!res || res->status != 200) return r;
-    r.reachable = true;
+    if (!res || res->status != 200) return std::nullopt;
 
     // CBOR array(bstr) — minimal parse mirroring the warehouse encoder.
     const std::string& body = res->body;
@@ -537,6 +730,7 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
         return v;
     };
 
+    std::vector<RevocationCertificate> certs;
     const long long n = head(4);
     for (long long i = 0; i < n; ++i) {
         const long long len = head(2);
@@ -544,12 +738,34 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
         const auto* p = reinterpret_cast<const uint8_t*>(body.data()) + bpos;
         bpos += static_cast<std::size_t>(len);
         try {
-            const auto cert = Serializer::decode_revocation_cert(
-                p, static_cast<size_t>(len));
+            auto cert = Serializer::decode_revocation_cert(p, static_cast<size_t>(len));
             RevocationCert::verify(cert);
             if (!(cert.block.address.user_id == chain))
                 throw RevocationError("certificate belongs to another chain");
+            certs.push_back(std::move(cert));
+        } catch (const std::exception&) { if (rejected) ++*rejected; }
+    }
+    return certs;
+}
 
+// Pull the chain's revocation certificates from the warehouse and import the
+// good ones: path nodes + the REVOCATION block (external) feed the local
+// revocation index. Another birth at a known place, another record on a known
+// number — a fork of the tree or of the author's branch — is kept beside the
+// first, not dropped (sync.md §10.11.3): which one counts is the owner's line
+// to say. The births and key changes of each path come along — a birth is how
+// a reader tells which of two stands. Of the reader's own chain no node is
+// taken: its tree is its own (`own`).
+static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
+                                               const UserId& chain,
+                                               const std::string& via,
+                                               const UserId* own = nullptr) {
+    RevFetchResult r{};
+    const auto certs = fetch_revocation_certs(chain, via, &r.rejected);
+    if (!certs) return r;
+    r.reachable = true;
+    for (const auto& cert : *certs) {
+        try {
             // The path's blocks first — the records behind replacements carry the
             // word a birth or a record stands by; where the room beside is
             // full, what is not the owner's gives way.
@@ -1222,7 +1438,7 @@ static MergeState load_merge_state(const fs::path& data_dir, NodeIndex leaf) {
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 static int cmd_identity_create(const fs::path& data_dir) {
-    if (fs::exists(key_path(data_dir, 0))) {
+    if (has_identity(data_dir)) {
         std::cerr << "Identity already exists in " << data_dir
                   << " — run: bc identity show\n";
         return 1;
@@ -1230,13 +1446,21 @@ static int cmd_identity_create(const fs::path& data_dir) {
 
     std::cerr << "Generating keys for 32 nodes (root → default branch)...\n";
 
+    // With --safe the keys above the branch go straight to the safe, sealed once.
     const auto path_idxs = path_indices(DEFAULT_LEAF);  // 32 indices: root to leaf
     std::unordered_map<NodeIndex, KeyPair> key_map;
     key_map.reserve(path_idxs.size());
+    g_safe_batch = !g_safe_path.empty();
     for (NodeIndex idx : path_idxs) {
         auto kp = Crypto::generate_keypair();
         save_keypair(data_dir, idx, kp);
         key_map[idx] = kp;
+    }
+    if (g_safe_batch) {
+        write_safe();
+        g_safe_batch = false;
+        std::cerr << "Ключи корня и предков — в сейфе " << g_safe_path.string()
+                  << "; на устройстве — ключ ветки (blockchain.md §4.5)\n";
     }
 
     fs::create_directories(data_dir / "db");
@@ -1256,6 +1480,118 @@ static int cmd_identity_create(const fs::path& data_dir) {
     std::cout << "Identity created.\n";
     std::cout << "User ID: " << to_hex(root_kp.pub.bytes) << "\n";
     std::cout << "Data:    " << fs::absolute(data_dir).string() << "\n";
+    return 0;
+}
+
+// ── Keys and the safe (blockchain.md §4.5) ───────────────────────────────────
+
+static std::vector<std::pair<NodeIndex, std::string>> key_files(const fs::path& data_dir) {
+    std::vector<std::pair<NodeIndex, std::string>> out;   // node, extension
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(data_dir / "keys", ec)) {
+        const std::string name = e.path().filename().string();
+        const auto dot = name.find('.');
+        if (dot == std::string::npos) continue;
+        NodeIndex idx = 0;
+        try { idx = static_cast<NodeIndex>(std::stoul(name.substr(0, dot))); }
+        catch (...) { continue; }
+        out.emplace_back(idx, name.substr(dot));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// bc keys safe --safe FILE
+// The keys above the branches — the root's included — go to the safe, sealed
+// with a passphrase; the device keeps the branches' own keys and the public
+// halves of the rest. The safe is written first; only then the device lets go.
+static int cmd_keys_safe(const fs::path& data_dir) {
+    if (g_safe_path.empty()) {
+        std::cerr << "Usage: bc keys safe --safe FILE [--passphrase-file F]\n";
+        return 1;
+    }
+    if (!has_identity(data_dir)) {
+        std::cerr << "Identity not found — run: bc identity create\n";
+        return 1;
+    }
+    std::map<NodeIndex, KeyPair> taking;
+    std::vector<NodeIndex>       staying;
+    for (const auto& [idx, ext] : key_files(data_dir)) {
+        if (ext != ".key") continue;
+        if (is_branch_key(idx)) staying.push_back(idx);
+        else taking[idx] = load_keypair(data_dir, idx);
+    }
+    if (taking.empty()) {
+        std::cout << "ключей выше веток на устройстве нет — сейф не нужен\n";
+        return 0;
+    }
+    auto& safe = opened_safe();
+    for (const auto& [idx, kp] : taking) safe.keys[idx] = kp;
+    write_safe();
+    for (const auto& [idx, kp] : taking) {
+        write_private(pub_path(data_dir, idx), kp.pub.bytes.data(), 32);
+        fs::remove(key_path(data_dir, idx));
+    }
+    std::cout << "в сейф " << g_safe_path.string() << " ушло ключей: " << taking.size()
+              << " — корень и предки веток\n"
+              << "на устройстве остались ключи веток:";
+    for (NodeIndex idx : staying) std::cout << " " << idx;
+    std::cout << "\nХраните сейф отдельно от устройства и помните пароль: без них не отозвать "
+                 "украденный ключ ветки и не завести новую ветку. Команды, которым нужен ключ "
+                 "из сейфа, берут --safe ФАЙЛ (blockchain.md §4.5).\n";
+    return 0;
+}
+
+// bc keys restore --safe FILE
+// The safe's keys back onto the device — to move to a new device, or to stop
+// keeping a safe. The safe file itself is left as it is.
+static int cmd_keys_restore(const fs::path& data_dir) {
+    if (g_safe_path.empty() || !fs::exists(g_safe_path)) {
+        std::cerr << "Usage: bc keys restore --safe FILE [--passphrase-file F]\n";
+        return 1;
+    }
+    const auto& safe = opened_safe();
+    for (const auto& [idx, kp] : safe.keys) {
+        uint8_t both[96];
+        std::copy(kp.pub.bytes.begin(), kp.pub.bytes.end(), both);
+        std::copy(kp.sec.bytes.begin(), kp.sec.bytes.end(), both + 32);
+        write_private(key_path(data_dir, idx), both, sizeof both);
+        std::error_code ec;
+        fs::remove(pub_path(data_dir, idx), ec);
+    }
+    std::cout << "из сейфа на устройство вернулось ключей: " << safe.keys.size() << "\n";
+    return 0;
+}
+
+// bc keys list [--safe FILE]
+// Where each key of this identity lies: on the device, in the safe, revoked.
+static int cmd_keys_list(const fs::path& data_dir) {
+    if (!has_identity(data_dir)) {
+        std::cerr << "Identity not found — run: bc identity create\n";
+        return 1;
+    }
+    std::size_t on_device = 0, in_safe = 0;
+    for (const auto& [idx, ext] : key_files(data_dir)) {
+        if (ext == ".key") ++on_device;
+        if (ext == ".pub") ++in_safe;
+    }
+    std::cout << "на устройстве ключей: " << on_device << ", в сейфе: " << in_safe << "\n";
+    for (const auto& [idx, ext] : key_files(data_dir)) {
+        const char* where = ext == ".key" ? "на устройстве" : ext == ".pub" ? "в сейфе"
+                          : ext.rfind(".key.revoked", 0) == 0 ? "отозван" : nullptr;
+        if (!where) continue;
+        std::string pub;
+        try { pub = short_hex(public_key_of(data_dir, idx).bytes); } catch (...) {}
+        std::cout << "  узел " << std::setw(10) << idx << "  глубина " << std::setw(2)
+                  << node_depth(idx) << "  " << where << (pub.empty() ? "" : "  " + pub) << "\n";
+    }
+    if (!g_safe_path.empty()) {
+        const auto& safe = opened_safe();
+        std::cout << "сейф " << g_safe_path.string() << " открыт, ключей в нём: " << safe.keys.size() << "\n";
+        for (const auto& [idx, kp] : safe.keys)
+            if (!fs::exists(pub_path(data_dir, idx)))
+                std::cout << "  узел " << idx << ": в сейфе, но на устройстве тоже — лишняя копия\n";
+    }
     return 0;
 }
 
@@ -1285,7 +1621,7 @@ static int cmd_branch_init(const fs::path& data_dir, int argc, char** argv) {
         return 1;
     }
 
-    if (!fs::exists(key_path(data_dir, 0))) {
+    if (!has_identity(data_dir)) {
         std::cerr << "Identity not found — run: bc identity create\n";
         return 1;
     }
@@ -1295,21 +1631,26 @@ static int cmd_branch_init(const fs::path& data_dir, int argc, char** argv) {
         return 0;
     }
 
-    // Generate keypairs only for nodes that don't have keys yet.
-    const auto path_idxs = path_indices(leaf);
-    std::unordered_map<NodeIndex, KeyPair> new_keys;
-    for (NodeIndex idx : path_idxs) {
-        if (!fs::exists(key_path(data_dir, idx))) {
-            auto kp = Crypto::generate_keypair();
-            save_keypair(data_dir, idx, kp);
-            new_keys[idx] = kp;
-        }
-    }
-
     LmdbStorage storage(data_dir / "db");
     Validator   validator(storage);
     Blockchain  bc(storage, validator);
     const UserId uid = load_user_id(data_dir);
+
+    // New keys only for the nodes the tree does not have yet — a node whose key
+    // lies in the safe is not new. The parents that sign the births are found
+    // first (from the safe, if they are there), before anything is written.
+    const auto path_idxs = path_indices(leaf);
+    std::unordered_map<NodeIndex, KeyPair> new_keys;
+    for (NodeIndex idx : path_idxs)
+        if (!storage.has_node(uid, idx)) {
+            if (idx != 0 && !new_keys.count((idx - 1) / 2))
+                (void)load_keypair(data_dir, (idx - 1) / 2);   // the parent signs the birth
+            new_keys[idx] = Crypto::generate_keypair();
+        }
+    g_safe_batch = !g_safe_path.empty();
+    for (const auto& [idx, kp] : new_keys) save_keypair(data_dir, idx, kp);
+    if (g_safe_batch && !new_keys.empty()) write_safe();
+    g_safe_batch = false;
 
     bc.ensure_path(uid, leaf, [&](NodeIndex n) -> KeyPair {
         auto it = new_keys.find(n);
@@ -6790,6 +7131,11 @@ static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
                 + to_hex(env.from.bytes.data(), env.from.bytes.size());
             auto it = serving.find(key);
             if (it == serving.end()) {
+                // Freshness (blockchain.md §6.7 rule 11, sync.md §10.3): the initiator's
+                // revocations from the same aggregator, before this side takes its half.
+                const auto rf = fetch_import_revocations(ctx.storage, env.from, via, &ctx.user_id);
+                if (rf.imported > 0)
+                    std::cerr << "partner revocations refreshed: " << rf.imported << "\n";
                 it = serving.emplace(key, std::make_unique<Serving>(
                          ctx, cache, leaf, depth, channel, env)).first;
                 std::cerr << "Dialogue opened by "
@@ -7333,8 +7679,72 @@ static std::optional<Block> find_block(Context& ctx, const std::string& via, con
 // and asks once for the branch's key path: it is published from the nodes this
 // device holds — its own, or a partner's that a merge brought — and the block
 // goes again.
+// What the owner did not write, lying on the aggregator: forks of this chain's
+// branches — two blocks on one number, which a stolen key leaves behind
+// (blockchain.md §6.7 rule 13) — and records about its nodes that are not on
+// this device, written by a stolen ancestor key (rule 10). The owner hears of
+// them on any upload, not only when an upload of theirs collides, until a
+// record of theirs settles it: a branch whose key they revoked is not told of,
+// nor a record their own record already cuts. Once per chain and aggregator
+// in a run.
+static void warn_own_chain(const IStorage& storage, const std::string& via, const UserId& chain) {
+    static std::set<std::string> looked;
+    if (!looked.insert(via + "|" + to_hex(chain.bytes)).second) return;
+    const Validator     validator(storage);
+    std::set<NodeIndex> told;   // one word per branch
+    try {
+        httplib::Client cli(via);
+        cli.set_connection_timeout(5);
+        const auto res = cli.Get("/forks/" + to_hex(chain.bytes));
+        const auto v   = res && res->status == 200 ? records::json::Reader(res->body).read()
+                                                   : records::json::Value{};
+        const auto* arr = v.is_object() ? records::json::find(v.object, "forks") : nullptr;
+        if (arr && arr->is_array()) for (const auto& f : arr->array) {
+            if (!f.is_object()) continue;
+            const auto* n = records::json::find(f.object, "node");
+            const auto* i = records::json::find(f.object, "index");
+            if (!n || !n->is_number() || !i || !i->is_number()) continue;
+            const auto node = static_cast<NodeIndex>(n->number);
+            if (!storage.branch_tip_index(chain, node).has_value()) continue;    // not a branch here
+            if (validator.effective_revocation(chain, node).has_value()) continue; // handled already
+            if (!told.insert(node).second) continue;
+            std::cerr << "внимание: на " << via << " у ветки " << node << " на №"
+                      << static_cast<BlockIndex>(i->number)
+                      << " два разных блока — так бывает, когда ключ ветки украден. "
+                         "Посмотрите: bc revoke blocks --node " << node << " --via " << via
+                      << " (blockchain.md §6.7 rule 13)\n";
+        }
+    } catch (const std::exception&) {}
+    try {
+        const auto certs = fetch_revocation_certs(chain, via);
+        if (certs) for (const auto& cert : *certs) {
+            const BlockAddress& at = cert.block.address;
+            if (!storage.branch_tip_index(chain, at.node_index).has_value()) continue; // not ours
+            if (storage.has_block(at) &&
+                Crypto::hash_block(storage.get_block(at)) == Crypto::hash_block(cert.block))
+                continue;                                         // written here
+            if (!validator.owners_block(cert.block)) continue;    // cut by a record of ours
+            if (!told.insert(at.node_index).second) continue;
+            std::cerr << "внимание: на " << via << " лежит запись ключа узла " << at.node_index
+                      << " об узле " << RevocationCert::payload(cert).revoked_node_index
+                      << ", которой нет на этом устройстве. ";
+            if (at.node_index == 0)
+                std::cerr << "Если её писали не вы, украден ключ корня, а его отозвать некому "
+                             "(blockchain.md §11.5)\n";
+            else
+                std::cerr << "Если её писали не вы, ключ узла " << at.node_index
+                          << " украден. Посмотрите: bc revoke blocks --node " << at.node_index
+                          << " --via " << via << " (blockchain.md §6.7 rule 10)\n";
+        }
+    } catch (const std::exception&) {}
+}
+
 static int send_block(const IStorage& storage, const std::string& via, const Block& block,
                       std::string* answer = nullptr) {
+    struct WarnAfter {   // after the upload, whatever its answer
+        const IStorage& s; const std::string& v; const UserId& c;
+        ~WarnAfter() { warn_own_chain(s, v, c); }
+    } warn_after{storage, via, block.address.user_id};
     httplib::Client cli(via);  // scheme-aware: plain host:port, http:// or https://
     cli.set_connection_timeout(5);
     const auto        cbor = Serializer::encode(block);
@@ -10758,7 +11168,8 @@ static int cmd_revoke_create(const fs::path& data_dir, int argc, char** argv) {
                                    ancestor, ancestor_kp, now, last_good);
 
     if (fresh.has_value()) {
-        // The compromised key file steps aside; the branch continues fresh.
+        // The compromised key file steps aside; the branch continues fresh. A
+        // key above the branches goes to the safe, when this command has one.
         const auto kp_path = key_path(data_dir, revoked);
         if (fs::exists(kp_path))
             fs::rename(kp_path, fs::path(kp_path.string() + ".revoked"));
@@ -11036,6 +11447,20 @@ R"(Usage: bc [--data-dir PATH] <command> [--leaf INDEX]
 Identity:
   identity create                  Generate keys and create default branch
   identity show                    Show your User ID
+  identity create --safe FILE      The same, the keys above the branch going straight
+                                       to a safe sealed with a passphrase
+
+Keys and the safe (blockchain.md §4.5) — key files are the owner's alone (600):
+  keys safe --safe FILE            Move the keys above the branches, root included,
+                                       into FILE sealed with a passphrase; the
+                                       device keeps the branches' own keys. Keep
+                                       FILE away from the device
+  keys restore --safe FILE         Bring the safe's keys back onto the device
+  keys list [--safe FILE]          Where each key lies: device, safe, revoked
+  --safe FILE                      Commands that need a key from the safe take it:
+                                       revoke create, branch init, native-install
+  --passphrase-file FILE           The safe's passphrase from a file; or set
+                                       BC_PASSPHRASE; else it is asked for
 
 Branches:
   branch init <leaf_index>         Init a new branch (decimal or 0x hex)
@@ -11462,6 +11887,9 @@ int main(int argc, char** argv) {
         const char* home = std::getenv("HOME");
         data_dir = home ? fs::path(home) / ".blockchain" : fs::path(".blockchain");
     }
+    g_safe_path       = flag_val(argc, argv, "--safe");
+    g_passphrase_file = flag_val(argc, argv, "--passphrase-file");
+    harden_keys(data_dir);
 
     const auto pos = get_positionals(argc, argv);
     if (pos.empty()) { print_usage(); return 1; }
@@ -11470,6 +11898,9 @@ int main(int argc, char** argv) {
 
     try {
         if      (cmd == "identity"  && subcmd == "create")  return cmd_identity_create(data_dir);
+        else if (cmd == "keys"      && subcmd == "safe")    return cmd_keys_safe(data_dir);
+        else if (cmd == "keys"      && subcmd == "restore") return cmd_keys_restore(data_dir);
+        else if (cmd == "keys"      && subcmd == "list")    return cmd_keys_list(data_dir);
         else if (cmd == "identity"  && subcmd == "show")    return cmd_identity_show(data_dir);
         else if (cmd == "concept"   && subcmd == "add")     return cmd_concept_add(data_dir, argc, argv);
         else if (cmd == "concept"   && subcmd == "link")    return cmd_concept_link(data_dir, argc, argv);

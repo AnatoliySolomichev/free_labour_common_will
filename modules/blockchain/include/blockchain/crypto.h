@@ -2,6 +2,9 @@
 
 #include "types.h"
 
+#include <string>
+#include <vector>
+
 namespace blockchain {
 
 // Wrapper around libsodium. All methods are static; no state.
@@ -29,6 +32,21 @@ public:
     // Hash of a block's canonical CBOR encoding.
     // Throws: SerializationError, CryptoError.
     static Hash hash_block(const Block& block);
+
+    // Secrets sealed with a passphrase — the safe that keeps the keys of the
+    // nodes above the branches off the device (blockchain.md §4.5): the key
+    // from the passphrase by Argon2id, the seal XSalsa20-Poly1305. The sealed
+    // bytes carry what opening needs: a mark, the Argon2id cost, salt, nonce.
+    // `strength`: how hard the passphrase is to guess per try — `moderate`
+    // (256 MiB, about a second) for a safe, `interactive` for tests.
+    enum class Strength { interactive, moderate };
+    // Throws: CryptoError.
+    static std::vector<uint8_t> seal(const std::vector<uint8_t>& plain,
+                                     const std::string& passphrase,
+                                     Strength strength = Strength::moderate);
+    // Throws: CryptoError — a wrong passphrase, or a seal that was tampered with.
+    static std::vector<uint8_t> open_sealed(const std::vector<uint8_t>& sealed,
+                                            const std::string& passphrase);
 };
 
 } // namespace blockchain

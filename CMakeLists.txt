@@ -70,6 +70,18 @@ if(TEST_E2E)
     set_tests_properties(e2e_review_demo PROPERTIES
         DEPENDS "bc;aggregator_server" TIMEOUT 120)
 
+    # Keys (blockchain.md §4.5, sync.md §10.11): the safe for the root and
+    # ancestor keys, and a stolen key — the owner hears of a fork of their
+    # branch and of a record they did not write; a responder in a merge pulls
+    # the partner's revocations. Own port, like the other walkthroughs.
+    add_test(
+        NAME e2e_keys_demo
+        COMMAND ${CMAKE_COMMAND} -E env BUILD=${CMAKE_BINARY_DIR} PORT=19382
+                bash ${CMAKE_SOURCE_DIR}/docs/pilot/keys-demo.sh
+    )
+    set_tests_properties(e2e_keys_demo PROPERTIES
+        DEPENDS "bc;aggregator_server" TIMEOUT 180)
+
     # Browser extension (docs/extension.md): the native messaging host protocol,
     # and — when Node.js and Playwright are installed — the real Chromium; with
     # Firefox and geckodriver, the real Firefox with bc.xpi installed unsigned.

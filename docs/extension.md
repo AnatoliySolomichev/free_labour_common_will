@@ -59,7 +59,7 @@
 
 ## 5. Установка
 
-1. Собрать `bc` и завести личность (`bc identity create`), если её нет.
+1. Собрать `bc` и завести личность (`bc identity create`), если её нет. Если ключи корня и предков лежат в сейфе (blockchain.md §4.5), `bc native-install` в следующем шаге берёт `--safe ФАЙЛ`: ветку браузера рождает ключ родителя.
 2. Поставить хост:
    ```
    bc native-install --via URL_АГРЕГАТОРА [--browser chromium|chrome|firefox|all]
@@ -143,6 +143,7 @@ Node.js, Playwright, Firefox ESR и geckodriver — в образе (`docker/Doc
 
 ## 9. История изменений
 
+- **v0.4** (2026-11-13) — ключи в сейфе (blockchain.md §4.5): `bc native-install` берёт `--safe ФАЙЛ`, если ключи предков там. Предупреждения `bc` о развилке и чужой записи (sync.md §10.11.7) окно пока не показывает: слова `bc` оно выводит только при отказе.
 - **v0.3** (2026-10-24) — Firefox (у участника на хосте Firefox ESR 153, Chromium нет): окно проверено в настоящем Firefox ESR той же версии — `firefox_test.py` в `e2e_extension`, Firefox и geckodriver в `docker/Dockerfile`. `bc.xpi` для постоянной установки (extension.md §5). Слова Firefox об ошибках хоста окно переводит, как и слова Chromium; проверки обоих браузеров смотрят эти слова. `--profile` с `--browser firefox` — отказ: манифест хоста Firefox ищет только в `~/.mozilla`. Сценарий для хоста в проверке ставит манифесты всех браузеров и запускает хост с аргументами Firefox.
 - **v0.2** (2026-10-23) — браузер на хосте, `bc` в контейнере (extension.md §5.1): `bc native-install --docker КОНТЕЙНЕР` печатает сценарий для хоста — скрипт запуска через `docker exec`, манифесты, проверка кадром `whoami`. Окно держит один канал к `bc` (`connectNative`) вместо запуска на каждый запрос; слова браузера об ошибках хоста — по-человечески. Проверка `e2e_extension` прогоняет и сценарий для хоста.
 - **v0.1** (2026-10-23) — окно расширения для соцслоя и отзывов (решения участника 2026-10-23): подпись — `bc` веткой браузера через native messaging, белый список заметок; `bc native-host`, `bc native-install`; `--json` у `bc social show` и `bc review show`; проверка протокола и настоящего Chromium (`e2e_extension`); Node.js и Playwright — в `docker/Dockerfile`.

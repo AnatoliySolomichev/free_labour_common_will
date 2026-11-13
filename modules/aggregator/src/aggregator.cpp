@@ -441,6 +441,25 @@ bool AggregatorStorage::take_place(const Block& block) {
     return true;
 }
 
+std::vector<UserId> AggregatorStorage::chains_with_forks() const {
+    std::vector<UserId> out;
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "chains_with_forks: begin");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, impl_->dbi_frk_br, &cur) != MDB_SUCCESS) { mdb_txn_abort(txn); return out; }
+    MDB_val k{}, v{};
+    for (int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST); rc == MDB_SUCCESS;
+         rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT)) {
+        if (k.mv_size != 36) continue;
+        UserId c;
+        std::memcpy(c.bytes.data(), k.mv_data, 32);
+        if (out.empty() || !(out.back() == c)) out.push_back(c);   // keys sorted: one per chain
+    }
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    return out;
+}
+
 std::vector<AggregatorStorage::Fork> AggregatorStorage::forks(const UserId& chain) const {
     std::vector<Fork> out;
     MDB_txn* txn;

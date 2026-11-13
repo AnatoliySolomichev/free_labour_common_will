@@ -343,6 +343,21 @@ public:
     // Хеш блока (по канонической CBOR-сериализации, с подписью)
     // Используется как prev_hash, в пломбах и в слиянии
     static Hash hash_block(const Block& block);
+
+    // Печать паролем — сейф ключей корня и предков (blockchain.md §4.5):
+    // ключ из пароля — Argon2id, печать — XSalsa20-Poly1305. Запечатанные байты
+    // несут всё, что нужно для вскрытия: метку BCSEAL1, цену Argon2id, соль, нонс.
+    // moderate — 256 МиБ и около секунды на попытку, для сейфа;
+    // interactive — для тестов.
+    enum class Strength { interactive, moderate };
+    // Бросает: CryptoError
+    static std::vector<uint8_t> seal(const std::vector<uint8_t>& plain,
+                                     const std::string& passphrase,
+                                     Strength strength = Strength::moderate);
+    // Бросает: CryptoError — неверный пароль или изменённые байты; одно от
+    // другого не отличить
+    static std::vector<uint8_t> open_sealed(const std::vector<uint8_t>& sealed,
+                                            const std::string& passphrase);
 };
 ```
 
@@ -874,6 +889,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.10** — печать паролем (решение участника 2026-11-13, `blockchain.md §4.5`): `Crypto::seal`, `Crypto::open_sealed`, `Crypto::Strength`.
 - **v0.9** — уступка мест рядом: `keep_external_block` и `keep_node` с правилом уступки; `Validator::owners_block`, `Validator::node_stands`; сменённый ключ замены признаётся в правилах 6 и 10 (`sync.md §10.11.3`).
 - **v0.8** — развилки чужих цепей (решение участника 2026-11-13, `sync.md §10.11.3`): `IStorage::keep_external_block`, `IStorage::external_blocks_at`, `IStorage::keep_node`, `IStorage::nodes_at`, `IStorage::kBeside`; таблицы `external_beside` и `nodes_beside`; `Validator::standing_node`; записи на номере читаются все, считается первая по правилу 10; рождения и записи замены ищутся по отпечатку; `birth_stands` принимает рождение заменой после линии.
 - **v0.7** — блок замены (решение участника 2026-11-02, `blockchain.md §6.7`, правило 9): `Blockchain::take_replacement`, `Validator::replacement_record`; в `BranchRevocationStatus` — `awaiting_replacement`, `line`, `continuation_off_line`; эпоха замены начинается только её блоком.

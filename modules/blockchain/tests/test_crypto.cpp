@@ -68,3 +68,22 @@ TEST(Crypto, VerifyTamperedSig) {
     sig.bytes[0] ^= 0xFF;
     EXPECT_FALSE(Crypto::verify(data.data(), data.size(), sig, kp.pub));
 }
+
+// ── Seal with a passphrase (blockchain.md §4.5) ────────────────────────────────
+
+TEST(CryptoSeal, OpensWithTheSamePassphraseOnly) {
+    const std::vector<uint8_t> secret{1, 2, 3, 4, 5, 250, 251, 252};
+    const auto sealed = Crypto::seal(secret, "кот на крыше", Crypto::Strength::interactive);
+    EXPECT_NE(std::vector<uint8_t>(sealed.end() - secret.size(), sealed.end()), secret);
+    EXPECT_EQ(Crypto::open_sealed(sealed, "кот на крыше"), secret);
+    EXPECT_THROW(Crypto::open_sealed(sealed, "кот на крыш"), CryptoError);
+    EXPECT_NE(Crypto::seal(secret, "кот на крыше", Crypto::Strength::interactive), sealed);   // своя соль
+}
+
+TEST(CryptoSeal, ATamperedSealDoesNotOpen) {
+    const std::vector<uint8_t> secret(100, 0x42);
+    auto sealed = Crypto::seal(secret, "pass", Crypto::Strength::interactive);
+    sealed.back() ^= 0x01;
+    EXPECT_THROW(Crypto::open_sealed(sealed, "pass"), CryptoError);
+    EXPECT_THROW(Crypto::open_sealed({1, 2, 3}, "pass"), CryptoError);
+}

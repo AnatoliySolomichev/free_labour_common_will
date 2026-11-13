@@ -382,6 +382,46 @@ TEST(BranchKeys, AForkIsKeptAsEvidence) {
     std::filesystem::remove_all(db);
 }
 
+// Улика развилки идёт и между агрегаторами (sync.md §10.10): соперник лежит в
+// стороне и в манифест блоков не входит — сосед спрашивает развилки цепи отдельно
+// и проводит соперника через ту же дверь.
+TEST(BranchKeys, AggregatorsPassTheEvidenceOfAFork) {
+    Chain      a("fork_gossip");
+    const auto db_a = std::filesystem::temp_directory_path() / "bc_branch_keys_fork_gossip_a";
+    const auto db_b = std::filesystem::temp_directory_path() / "bc_branch_keys_fork_gossip_b";
+    std::filesystem::remove_all(db_a);
+    std::filesystem::remove_all(db_b);
+    const KeyPair& kp    = a.keys.at(kLeaf);
+    const Block    first = a.write(kp);
+    Block rival          = first;
+    rival.payload        = {0x81, 0x01};
+    rival                = resigned(rival, kp);
+    {
+        AggregatorStorage storage_a(db_a), storage_b(db_b);
+        Live              agg_a(storage_a, 18976);
+        const KeyPath     path = a.path();
+        ASSERT_EQ(agg_a.status(agg_a.cli.Post("/keypaths/" + hex(KeyPathCert::signer_key(path).bytes),
+                                              cbor(path), "application/cbor")),
+                  200);
+        ASSERT_EQ(agg_a.status(agg_a.cli.Post("/blocks", cbor(first), "application/cbor")), 200);
+        ASSERT_EQ(agg_a.status(agg_a.cli.Post("/blocks", cbor(rival), "application/cbor")), 200);
+        ASSERT_EQ(storage_a.forks(a.uid).size(), 1u);
+        const auto man = agg_a.cli.Get("/forks/manifest");
+        ASSERT_TRUE(man && man->status == 200);
+        EXPECT_NE(man->body.find(hex(a.uid.bytes)), std::string::npos);
+
+        Live agg_b(storage_b, 18977, {"http://127.0.0.1:18976"});
+        bool seen = false;
+        for (int i = 0; i < 100 && !seen; ++i) {
+            seen = !storage_b.forks(a.uid).empty();
+            if (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        EXPECT_TRUE(seen) << "the fork did not come to the peer within 10s";
+    }
+    std::filesystem::remove_all(db_a);
+    std::filesystem::remove_all(db_b);
+}
+
 // Развилка, где на месте блок вора, а в стороне блок хозяина: агрегатор меняет их
 // местами (blockchain.md §6.7 правила 9, 12) — витрины читают то, что стоит.
 TEST(BranchKeys, ASwapPutsTheOwnersRivalInPlace) {

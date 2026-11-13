@@ -736,6 +736,16 @@ void AggregatorServer::setup_routes() {
         }
     });
 
+    // Registered before /forks/:chain — httplib matches in registration order.
+    svr.Get("/forks/manifest", [&](const httplib::Request&, httplib::Response& res) {
+        const auto chains = storage_.chains_with_forks();
+        std::string body = "{\"hashes\":[";   // chain ids; same shape as other manifests
+        for (std::size_t i = 0; i < chains.size(); ++i)
+            body += std::string(i ? "," : "") + "\"" + to_hex(chains[i].bytes) + "\"";
+        body += "]}";
+        res.set_content(body, "application/json");
+    });
+
     // ── GET /forks/:chain ─────────────────────────────────────────────────────
     // Forks of the chain's branches (blockchain.md §6.7 rule 13): addresses holding two
     // blocks. A bilateral act with a forked branch waits until an ancestor
@@ -2766,6 +2776,28 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
                     keys_.learn_rotation(b);
             }
         } catch (...) {}
+    }
+
+    // 7. The evidence of forks (blockchain.md §6.7 rule 13, sync.md §7.6): a
+    // rival lies aside, out of the manifest above — asked for chain by chain and
+    // taken through the same door. Here it lands as this branch's rival, or in
+    // place with the peer's kept block coming as the rival: either way the fork
+    // is seen here too, and deals of that branch wait for the owner's line.
+    for (const Hash& ch : manifest_hashes("/forks/manifest")) {
+        // The chain's forks name the block in place and the rival: both hashes.
+        for (const Hash& h : manifest_hashes("/forks/" + to_hex(ch.bytes))) {
+            if (storage_.get_block_by_hash(h)) continue;      // here already, in place or aside
+            try {
+                auto blk = cli.Get("/sync/block/" + to_hex(h.bytes));
+                if (!blk || blk->status != 200) continue;
+                const Block b = Serializer::decode_block(
+                    reinterpret_cast<const uint8_t*>(blk->body.data()), blk->body.size());
+                if (!(Crypto::hash_block(b) == h) || !(b.address.user_id.bytes == ch.bytes)) continue;
+                if (keys_.check(b, &storage_) != BranchKeys::Verdict::signed_by_branch) continue;
+                const Landed landed = land_block(storage_, keys_, b);
+                if (landed != Landed::duplicate && landed != Landed::branch_forked) ++pulled;
+            } catch (...) {}
+        }
     }
 
     if (pulled > 0 || gossiped > 0)
