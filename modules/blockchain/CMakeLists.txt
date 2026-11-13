@@ -55,6 +55,7 @@ add_executable(blockchain_tests
     tests/test_merge_snapshot.cpp
     tests/test_fraud.cpp
     tests/test_storage.cpp
+    tests/test_forks.cpp
     tests/test_validator.cpp
     tests/test_blockchain.cpp
     tests/test_key_path.cpp

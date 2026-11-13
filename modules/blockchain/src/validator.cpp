@@ -34,10 +34,12 @@ void Validator::validate_node(const Node& node, const UserId& user_id) const {
     const NodeIndex    parent = node.parent_index();
     const BlockAddress at{user_id, parent, node.birth.index};
     if (!storage_.has_node(user_id, parent)) throw NodeNotFoundError(parent);
-    const Block birth = storage_.has_block(at) ? storage_.get_block(at)
-                                               : storage_.get_external_block(at);
-    if (Crypto::hash_block(birth) != node.birth.hash)
+    const auto found = block_with_hash(at, node.birth.hash);
+    if (!found) {
+        if (blocks_at(at).empty()) throw BlockNotFoundError(at);
         throw ChainIntegrityError("node: its birth block is not the one it names");
+    }
+    const Block& birth = *found;
     if (!(node_born(birth) == node))
         throw ChainIntegrityError("node: differs from what its birth block says");
     if (!block_signed_by(birth, key_at(user_id, parent, node.birth.index)))
@@ -76,9 +78,9 @@ void Validator::validate_branch(const UserId& user_id, NodeIndex leaf_index) con
     if (leaf_index != 0) {
         // No branch is older than its birth (blockchain.md §11.2).
         const BlockAddress at{user_id, (leaf_index - 1) / 2, leaf.birth.index};
-        const Block birth = storage_.has_block(at) ? storage_.get_block(at)
-                                                   : storage_.get_external_block(at);
-        if (storage_.get_block({user_id, leaf_index, 0}).timestamp_claimed < birth.timestamp_claimed)
+        const auto birth = block_with_hash(at, leaf.birth.hash);
+        if (!birth) throw BlockNotFoundError(at);
+        if (storage_.get_block({user_id, leaf_index, 0}).timestamp_claimed < birth->timestamp_claimed)
             throw TimestampError("branch begins before its birth (blockchain.md §11.2)");
     }
     const auto st = branch_revocation_status(user_id, leaf_index);
@@ -184,10 +186,12 @@ bool names_record(const IStorage& storage, const Records& records, const Block& 
     for (const auto& [addr, rp] : records) {
         if (!(addr == p.record_address) || !rp.replacement_pubkey || *rp.replacement_pubkey != key)
             continue;
-        const bool own = storage.has_block(addr);
-        if (!own && !storage.has_external_block(addr)) continue;
-        const Block rec = own ? storage.get_block(addr) : storage.get_external_block(addr);
-        if (Crypto::hash_block(rec) == p.record_hash) return true;
+        // Of a fork of the author's branch every record is kept (sync.md §10.11.3).
+        const std::vector<Block> there = storage.has_block(addr)
+                                             ? std::vector<Block>{storage.get_block(addr)}
+                                             : storage.external_blocks_at(addr);
+        for (const Block& rec : there)
+            if (Crypto::hash_block(rec) == p.record_hash) return true;
     }
     return false;
 }
@@ -269,8 +273,7 @@ std::optional<Block> Validator::replacement_record(const UserId& user_id, NodeIn
     for (auto it = records.rbegin(); it != records.rend(); ++it) {
         const auto& [addr, rp] = *it;
         if (!rp.replacement_pubkey || *rp.replacement_pubkey != key) continue;
-        if (storage_.has_block(addr))          return storage_.get_block(addr);
-        if (storage_.has_external_block(addr)) return storage_.get_external_block(addr);
+        return counting_record_at(addr, node_index);   // that very record, of a fork too
     }
     return std::nullopt;
 }
@@ -295,8 +298,9 @@ void Validator::check_continuation(const UserId& user_id, NodeIndex node_index,
     } else if (node_index != 0) {
         // No branch is older than its birth (blockchain.md §11.2).
         const BlockAddress at{user_id, (node_index - 1) / 2, node.birth.index};
-        prev_ts = (storage_.has_block(at) ? storage_.get_block(at)
-                                          : storage_.get_external_block(at)).timestamp_claimed;
+        const auto birth = block_with_hash(at, node.birth.hash);
+        if (!birth) throw BlockNotFoundError(at);
+        prev_ts = birth->timestamp_claimed;
     }
     for (const Block& b : more) {
         if (!(b.address.user_id == user_id) || b.address.node_index != node_index ||
@@ -405,6 +409,13 @@ BranchRevocationStatus Validator::status_over(const UserId& user_id, NodeIndex n
 }
 
 bool Validator::birth_stands(const Block& birth, const RevocationState& st) const {
+    // Born by the replacement the revocation named, past the line: its epoch
+    // starts there (rule 9). A rotated successor of the replacement is not
+    // recognized here — MVP, as in author_record_counts.
+    if (st.replacement_pubkey && block_signed_by(birth, *st.replacement_pubkey) &&
+        (!st.last_good || st.last_good->index == EMPTY_BRANCH_INDEX ||
+         birth.address.block_index > st.last_good->index))
+        return true;
     if (!st.last_good.has_value()) return false;            // stopped: no line yet
     const LastGood& line = *st.last_good;
     if (line.index == EMPTY_BRANCH_INDEX || birth.address.block_index > line.index) return false;
@@ -414,12 +425,9 @@ bool Validator::birth_stands(const Block& birth, const RevocationState& st) cons
     Hash at = line.hash;
     for (BlockIndex i = line.index; i > birth.address.block_index; --i) {
         const BlockAddress step{birth.address.user_id, birth.address.node_index, i};
-        Block b;
-        if      (storage_.has_block(step))          b = storage_.get_block(step);
-        else if (storage_.has_external_block(step)) b = storage_.get_external_block(step);
-        else return true;
-        if (Crypto::hash_block(b) != at) return true;   // not the line's block: nothing to walk
-        at = b.prev_hash;
+        const auto b = block_with_hash(step, at);   // the line's block, of a fork too
+        if (!b) return true;                        // not here: nothing to walk, by the number
+        at = b->prev_hash;
     }
     return at == mine;
 }
@@ -433,28 +441,47 @@ bool Validator::node_invalidated_by_revocation(
         if (!st.has_value()) continue;
         const Node         c = storage_.get_node(user_id, indices[k]);
         const BlockAddress at{user_id, parent, c.birth.index};
-        if (!birth_stands(storage_.has_block(at) ? storage_.get_block(at)
-                                                 : storage_.get_external_block(at), *st))
-            return true;
+        const auto         birth = block_with_hash(at, c.birth.hash);
+        if (!birth) throw BlockNotFoundError(at);
+        if (!birth_stands(*birth, *st)) return true;
     }
     return false;
 }
 
-std::vector<std::pair<BlockAddress, RevocationPayload>>
-Validator::collect_revocations(const UserId& user_id, NodeIndex target) const {
-    std::vector<std::pair<BlockAddress, RevocationPayload>> found;
-    if (target == 0) return found;
+std::optional<Node> Validator::standing_node(const UserId& user_id, NodeIndex index) const {
+    if (index == 0)
+        return storage_.has_node(user_id, 0) ? std::optional<Node>(storage_.get_node(user_id, 0))
+                                             : std::nullopt;
+    const NodeIndex parent = (index - 1) / 2;
+    if (!standing_node(user_id, parent)) return std::nullopt;   // the place above is cut
+    const auto st = effective_revocation(user_id, parent);
+    for (const Node& n : storage_.nodes_at(user_id, index)) {
+        if (!st) return n;                                  // no word on the parent: the first
+        const auto birth = block_with_hash({user_id, parent, n.birth.index}, n.birth.hash);
+        if (birth && birth_stands(*birth, *st)) return n;
+    }
+    return std::nullopt;
+}
 
-    for (const BlockAddress& addr : storage_.get_revocation_addresses(user_id, target)) {
-        if (!is_ancestor(addr.node_index, target)) continue;
+std::vector<Block> Validator::blocks_at(const BlockAddress& addr) const {
+    if (storage_.has_block(addr)) return {storage_.get_block(addr)};
+    return storage_.external_blocks_at(addr);
+}
 
-        // Own chains live in `blocks`; partners' revocations arrive as imported
-        // certificates and live in `external_blocks` (blockchain.md §6.7 rule 8).
-        Block b;
-        const bool own = storage_.has_block(addr);
-        if      (own)                               b = storage_.get_block(addr);
-        else if (storage_.has_external_block(addr)) b = storage_.get_external_block(addr);
-        else continue;
+std::optional<Block> Validator::block_with_hash(const BlockAddress& addr, const Hash& hash) const {
+    for (Block& b : blocks_at(addr))
+        if (Crypto::hash_block(b) == hash) return std::move(b);
+    return std::nullopt;
+}
+
+std::optional<Block> Validator::counting_record_at(const BlockAddress& addr,
+                                                   NodeIndex target) const {
+    // Own chains live in `blocks`; partners' revocations arrive as imported
+    // certificates and live in `external_blocks` (blockchain.md §6.7 rule 8) — a
+    // fork of the author's branch there keeps both records, in the order they
+    // came (sync.md §10.11.3).
+    const bool own = storage_.has_block(addr);
+    for (Block& b : blocks_at(addr)) {
         if (b.type != BlockType::REVOCATION) continue;
         RevocationPayload rp;
         try {
@@ -467,11 +494,25 @@ Validator::collect_revocations(const UserId& user_id, NodeIndex target) const {
         // loses weight in the suspect zone, or off the author's line (rule 12).
         // Recursion is finite: authors are strictly shallower, the root is
         // unrevocable.
-        auto author_state = effective_revocation(user_id, addr.node_index);
+        auto author_state = effective_revocation(addr.user_id, addr.node_index);
         if (author_state.has_value() && !author_record_counts(b, own, *author_state))
             continue;
+        return std::move(b);
+    }
+    return std::nullopt;
+}
 
-        found.emplace_back(b.address, std::move(rp));
+std::vector<std::pair<BlockAddress, RevocationPayload>>
+Validator::collect_revocations(const UserId& user_id, NodeIndex target) const {
+    std::vector<std::pair<BlockAddress, RevocationPayload>> found;
+    if (target == 0) return found;
+
+    for (const BlockAddress& addr : storage_.get_revocation_addresses(user_id, target)) {
+        if (!is_ancestor(addr.node_index, target)) continue;
+        const auto rec = counting_record_at(addr, target);
+        if (!rec) continue;
+        found.emplace_back(rec->address, Serializer::decode_revocation_payload(
+                                             rec->payload.data(), rec->payload.size()));
     }
 
     // Root-most author first, then branch order (blockchain.md §4.4 gradient + "last word").

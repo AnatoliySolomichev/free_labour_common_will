@@ -67,6 +67,34 @@ public:
     virtual void for_each_external_block(
         std::function<bool(const Block&)> visitor) const = 0;
 
+    // ── Forks of other chains (sync.md §10.11.3) ───────────────────────────────
+    //
+    // Another chain's branch or tree may fork: two blocks on one address, two
+    // births at one place — a thief's and the owner's. Neither is dropped:
+    // the first stays where get_external_block / get_node find it, the next
+    // ones lie beside it in the order they came (up to kBeside), and which of
+    // them counts is the Validator's to say by the owner's line.
+
+    static constexpr std::size_t kBeside = 8;   // kept beside one address or place
+
+    // A block of another chain: in place if its address is free, else beside
+    // the one there. False — it is here already, or the address holds kBeside
+    // beside it. Throws: StorageError.
+    virtual bool keep_external_block(const Block& block) = 0;
+
+    // Every block of another chain at an address: the one in place, then those
+    // beside it, in the order they came. Throws: StorageError.
+    virtual std::vector<Block> external_blocks_at(const BlockAddress& address) const = 0;
+
+    // A node of another chain's tree: in place if its place is free, else beside
+    // the one there — another birth at the same place. False — this birth is
+    // here already, or the place holds kBeside beside it. Throws: StorageError.
+    virtual bool keep_node(const UserId& user_id, const Node& node) = 0;
+
+    // Every node at a place: the one in place, then those beside it, in the
+    // order they came. Throws: StorageError.
+    virtual std::vector<Node> nodes_at(const UserId& user_id, NodeIndex index) const = 0;
+
     // ── Merge snapshots (one per branch, blockchain.md §6.5) ────────────────────────────────
 
     // Store/replace the accumulated snapshot of a branch (overwrite allowed).
@@ -126,6 +154,11 @@ public:
     bool  has_external_block(const BlockAddress& address) const noexcept override;
     void  for_each_external_block(
         std::function<bool(const Block&)> visitor) const override;
+
+    bool               keep_external_block(const Block& block) override;
+    std::vector<Block> external_blocks_at(const BlockAddress& address) const override;
+    bool               keep_node(const UserId& user_id, const Node& node) override;
+    std::vector<Node>  nodes_at(const UserId& user_id, NodeIndex index) const override;
 
     void put_snapshot(
         const UserId& user_id, NodeIndex leaf_index, const MergeSnapshot& snapshot) override;

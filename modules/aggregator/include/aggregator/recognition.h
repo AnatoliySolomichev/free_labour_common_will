@@ -207,6 +207,15 @@ struct DealsOnTable {
     using Branch = std::pair<UserId, uint32_t>;
     std::map<Branch, std::vector<std::pair<uint64_t, int64_t>>> branch_time;   // index → latest claimed so far
     std::map<Branch, std::vector<std::pair<uint64_t, int64_t>>> witnessed_at;  // index → earliest merge fixing it
+    // Each merge that fixes a block — its index, the merge time and the partner
+    // whose half stands for it (sync.md §10.11.4): the owner without a copy of
+    // the branch knows whom they merged with and tells their blocks by it.
+    struct Fixing {
+        uint64_t                index = 0;
+        int64_t                 at    = 0;
+        std::array<uint8_t, 32> by{};
+    };
+    std::map<Branch, std::vector<Fixing>> fixings;   // by index
     // Blocks from the future (blockchain.md §9.4): each claims a time later — by
     // more than clocks may disagree — than it provably existed: it came here
     // earlier, or a merge fixed it earlier.

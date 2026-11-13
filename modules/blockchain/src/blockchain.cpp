@@ -180,8 +180,11 @@ Block Blockchain::take_replacement(const UserId& user_id, NodeIndex node_index,
     else if (node_index != 0) {
         const Node         n = storage_.get_node(user_id, node_index);
         const BlockAddress at{user_id, (node_index - 1) / 2, n.birth.index};
-        ts = std::max(ts, (storage_.has_block(at) ? storage_.get_block(at)
-                                                  : storage_.get_external_block(at)).timestamp_claimed);
+        const std::vector<Block> there = storage_.has_block(at)
+                                             ? std::vector<Block>{storage_.get_block(at)}
+                                             : storage_.external_blocks_at(at);
+        for (const Block& birth : there)                     // the birth it names, of a fork too
+            if (Crypto::hash_block(birth) == n.birth.hash) ts = std::max(ts, birth.timestamp_claimed);
     }
     Block k = build_signed_block(
         {user_id, node_index, tip.has_value() ? *tip + 1 : 0}, end, ts, BlockType::KEY_REPLACEMENT,

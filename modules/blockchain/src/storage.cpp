@@ -1,4 +1,5 @@
 #include "blockchain/storage.h"
+#include "blockchain/crypto.h"
 #include "blockchain/serializer.h"
 #include "blockchain/errors.h"
 #include <lmdb.h>
@@ -51,6 +52,8 @@ struct LmdbStorage::Impl {
     MDB_dbi  dbi_ext         = 0;
     MDB_dbi  dbi_snapshots   = 0;
     MDB_dbi  dbi_revocations = 0;
+    MDB_dbi  dbi_ext_beside  = 0;   // address(40)‖seq(8) → CBOR(Block): forks of other chains
+    MDB_dbi  dbi_node_beside = 0;   // node key(36)‖seq(8) → CBOR(Node): other births at a place
 };
 
 // ── Transaction ───────────────────────────────────────────────────────────────
@@ -78,7 +81,7 @@ LmdbStorage::LmdbStorage(std::filesystem::path db_path)
     std::filesystem::create_directories(db_path);
 
     lcheck(mdb_env_create(&impl_->env),             "mdb_env_create");
-    lcheck(mdb_env_set_maxdbs(impl_->env, 6),       "mdb_env_set_maxdbs");
+    lcheck(mdb_env_set_maxdbs(impl_->env, 10),      "mdb_env_set_maxdbs");
     lcheck(mdb_env_set_mapsize(impl_->env, 1u << 30),"mdb_env_set_mapsize"); // 1 GiB
     lcheck(mdb_env_open(impl_->env, db_path.c_str(), 0, 0600), "mdb_env_open");
 
@@ -89,7 +92,9 @@ LmdbStorage::LmdbStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "blocks",    MDB_CREATE, &impl_->dbi_blocks))    != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "external",  MDB_CREATE, &impl_->dbi_ext))       != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "snapshots", MDB_CREATE, &impl_->dbi_snapshots)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "revocations", MDB_CREATE, &impl_->dbi_revocations)) != MDB_SUCCESS) {
+        (rc = mdb_dbi_open(txn, "revocations", MDB_CREATE, &impl_->dbi_revocations)) != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "external_beside", MDB_CREATE, &impl_->dbi_ext_beside)) != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "nodes_beside", MDB_CREATE, &impl_->dbi_node_beside)) != MDB_SUCCESS) {
         mdb_txn_abort(txn);
         throw StorageError(std::string("mdb_dbi_open: ") + mdb_strerror(rc));
     }
@@ -417,6 +422,157 @@ bool LmdbStorage::has_external_block(const BlockAddress& address) const noexcept
         mdb_txn_abort(txn);
         return rc == MDB_SUCCESS;
     } catch (...) { return false; }
+}
+
+// ── Forks of other chains (sync.md §10.11.3) ─────────────────────────────────────
+
+namespace {
+
+// Entries beside `prefix` in arrival order (the key carries the sequence): raw
+// values, for the caller to decode.
+std::vector<std::vector<uint8_t>> beside(MDB_txn* txn, MDB_dbi dbi, const uint8_t* prefix,
+                                         std::size_t n) {
+    std::vector<std::vector<uint8_t>> out;
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, dbi, &cur) != MDB_SUCCESS) return out;
+    std::vector<uint8_t> from(prefix, prefix + n);
+    from.resize(n + 8, 0);
+    MDB_val mk{from.size(), from.data()}, mv{};
+    for (int rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
+         rc == MDB_SUCCESS && mk.mv_size == n + 8 && std::memcmp(mk.mv_data, prefix, n) == 0;
+         rc = mdb_cursor_get(cur, &mk, &mv, MDB_NEXT))
+        out.emplace_back(static_cast<const uint8_t*>(mv.mv_data),
+                         static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
+    mdb_cursor_close(cur);
+    return out;
+}
+
+// The next key beside `prefix`: prefix ‖ (count + 1), big-endian.
+std::vector<uint8_t> beside_key(const uint8_t* prefix, std::size_t n, std::size_t count) {
+    std::vector<uint8_t> k(prefix, prefix + n);
+    const uint64_t seq = count + 1;
+    for (int i = 7; i >= 0; --i) k.push_back(static_cast<uint8_t>(seq >> (8 * i)));
+    return k;
+}
+
+} // namespace
+
+bool LmdbStorage::keep_external_block(const Block& block) {
+    auto       k    = block_key(block.address);
+    const auto v    = Serializer::encode(block);
+    const Hash mine = Crypto::hash_block(block);
+    MDB_val    mk{k.size(), k.data()}, there{};
+    MDB_txn*   txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "keep_external_block: begin");
+    int rc = mdb_get(txn, impl_->dbi_ext, &mk, &there);
+    if (rc == MDB_NOTFOUND) {
+        MDB_val mv{v.size(), const_cast<uint8_t*>(v.data())};
+        rc = mdb_put(txn, impl_->dbi_ext, &mk, &mv, MDB_NOOVERWRITE);
+    } else if (rc == MDB_SUCCESS) {
+        // Taken: this very block, or one beside — nothing to do; another — beside.
+        const auto same = [&](const uint8_t* p, std::size_t n) {
+            try {
+                return Crypto::hash_block(Serializer::decode_block(p, n)) == mine;
+            } catch (const SerializationError&) { return false; }
+        };
+        if (same(static_cast<const uint8_t*>(there.mv_data), there.mv_size)) {
+            mdb_txn_abort(txn);
+            return false;
+        }
+        const auto next = beside(txn, impl_->dbi_ext_beside, k.data(), k.size());
+        for (const auto& b : next)
+            if (same(b.data(), b.size())) { mdb_txn_abort(txn); return false; }
+        if (next.size() >= kBeside) { mdb_txn_abort(txn); return false; }
+        auto    bk = beside_key(k.data(), k.size(), next.size());
+        MDB_val bmk{bk.size(), bk.data()}, mv{v.size(), const_cast<uint8_t*>(v.data())};
+        rc = mdb_put(txn, impl_->dbi_ext_beside, &bmk, &mv, MDB_NOOVERWRITE);
+    }
+    if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "keep_external_block: put"); }
+    // A record beside another on one number feeds the same index entry: the
+    // Validator reads every block at the address (blockchain.md §6.7 rule 8).
+    const int irc = index_revocation_in_txn(txn, impl_->dbi_revocations, block);
+    if (irc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(irc, "keep_external_block: rev_index"); }
+    lcheck(mdb_txn_commit(txn), "keep_external_block: commit");
+    return true;
+}
+
+std::vector<Block> LmdbStorage::external_blocks_at(const BlockAddress& address) const {
+    auto     k = block_key(address);
+    MDB_val  mk{k.size(), k.data()}, mv{};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "external_blocks_at: begin");
+    std::vector<std::vector<uint8_t>> raw;
+    const int rc = mdb_get(txn, impl_->dbi_ext, &mk, &mv);
+    if (rc == MDB_SUCCESS)
+        raw.emplace_back(static_cast<const uint8_t*>(mv.mv_data),
+                         static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
+    else if (rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "external_blocks_at: get"); }
+    if (rc == MDB_SUCCESS)
+        for (auto& b : beside(txn, impl_->dbi_ext_beside, k.data(), k.size())) raw.push_back(std::move(b));
+    mdb_txn_abort(txn);
+    std::vector<Block> out;
+    for (const auto& r : raw) {
+        try { out.push_back(Serializer::decode_block(r.data(), r.size())); }
+        catch (const SerializationError&) {}
+    }
+    return out;
+}
+
+bool LmdbStorage::keep_node(const UserId& user_id, const Node& node) {
+    auto       k = node_key(user_id, node.index);
+    const auto v = Serializer::encode(node);
+    MDB_val    mk{k.size(), k.data()}, there{};
+    MDB_txn*   txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "keep_node: begin");
+    int rc = mdb_get(txn, impl_->dbi_nodes, &mk, &there);
+    if (rc == MDB_NOTFOUND) {
+        MDB_val mv{v.size(), const_cast<uint8_t*>(v.data())};
+        rc = mdb_put(txn, impl_->dbi_nodes, &mk, &mv, MDB_NOOVERWRITE);
+    } else if (rc == MDB_SUCCESS) {
+        // Taken: the same birth — nothing to do; another birth — beside. The
+        // root has no birth: there is one root per chain.
+        const auto same = [&](const uint8_t* p, std::size_t n) {
+            try {
+                return Serializer::decode_node(p, n).birth == node.birth;
+            } catch (const SerializationError&) { return false; }
+        };
+        if (node.index == 0 || same(static_cast<const uint8_t*>(there.mv_data), there.mv_size)) {
+            mdb_txn_abort(txn);
+            return false;
+        }
+        const auto next = beside(txn, impl_->dbi_node_beside, k.data(), k.size());
+        for (const auto& n : next)
+            if (same(n.data(), n.size())) { mdb_txn_abort(txn); return false; }
+        if (next.size() >= kBeside) { mdb_txn_abort(txn); return false; }
+        auto    bk = beside_key(k.data(), k.size(), next.size());
+        MDB_val bmk{bk.size(), bk.data()}, mv{v.size(), const_cast<uint8_t*>(v.data())};
+        rc = mdb_put(txn, impl_->dbi_node_beside, &bmk, &mv, MDB_NOOVERWRITE);
+    }
+    if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "keep_node: put"); }
+    lcheck(mdb_txn_commit(txn), "keep_node: commit");
+    return true;
+}
+
+std::vector<Node> LmdbStorage::nodes_at(const UserId& user_id, NodeIndex index) const {
+    auto     k = node_key(user_id, index);
+    MDB_val  mk{k.size(), k.data()}, mv{};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "nodes_at: begin");
+    std::vector<std::vector<uint8_t>> raw;
+    const int rc = mdb_get(txn, impl_->dbi_nodes, &mk, &mv);
+    if (rc == MDB_SUCCESS)
+        raw.emplace_back(static_cast<const uint8_t*>(mv.mv_data),
+                         static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
+    else if (rc != MDB_NOTFOUND) { mdb_txn_abort(txn); lcheck(rc, "nodes_at: get"); }
+    if (rc == MDB_SUCCESS)
+        for (auto& n : beside(txn, impl_->dbi_node_beside, k.data(), k.size())) raw.push_back(std::move(n));
+    mdb_txn_abort(txn);
+    std::vector<Node> out;
+    for (const auto& r : raw) {
+        try { out.push_back(Serializer::decode_node(r.data(), r.size())); }
+        catch (const SerializationError&) {}
+    }
+    return out;
 }
 
 void LmdbStorage::for_each_external_block(

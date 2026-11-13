@@ -204,24 +204,21 @@ Block MergeSession::write_half(
 void MergeSession::import_partner_data(const BranchTipInfo& partner_tip) {
     const UserId partner_id = partner_tip.path.root.structural_pubkey;
 
-    for (const Node& node : KeyPathCert::nodes(partner_tip.path)) {
-        if (!storage_.has_node(partner_id, node.index))
-            storage_.put_node(partner_id, node);
-    }
+    // Another birth at a known place, another block on a known address — a
+    // fork of the partner's tree or branch — is kept beside the first, not
+    // dropped (sync.md §10.11.3): which one stands is the owner's line to say.
+    for (const Node& node : KeyPathCert::nodes(partner_tip.path))
+        storage_.keep_node(partner_id, node);
 
     // Births, key changes and the records behind replacements: what a later
     // check of this chain walks (blockchain.md §7.5).
     for (const auto* blocks : {&partner_tip.path.births, &partner_tip.path.changes,
                                &partner_tip.path.records})
         for (const Block& b : *blocks)
-            if (!storage_.has_block(b.address) && !storage_.has_external_block(b.address))
-                storage_.put_external_block(b);
+            if (!storage_.has_block(b.address)) storage_.keep_external_block(b);
 
-    if (partner_tip.tip_block.has_value()) {
-        const Block& block = *partner_tip.tip_block;
-        if (!storage_.has_external_block(block.address))
-            storage_.put_external_block(block);
-    }
+    if (partner_tip.tip_block.has_value() && !storage_.has_block(partner_tip.tip_block->address))
+        storage_.keep_external_block(*partner_tip.tip_block);
 }
 
 } // namespace blockchain

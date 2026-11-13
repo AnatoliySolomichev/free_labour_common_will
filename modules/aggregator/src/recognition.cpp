@@ -209,6 +209,17 @@ DealsOnTable compute_deals(const AggregatorStorage& storage) {
         const int64_t at = asked.merge->merge_timestamp;
         out.witnessed_at[{took.user_id, took.node_index}].push_back({took.block_index, at});
         out.witnessed_at[{mine.user_id, mine.node_index}].push_back({mine.block_index, at});
+        // The initiator's half is the responder's word; the block before the
+        // answer is the initiator's.
+        out.fixings[{took.user_id, took.node_index}].push_back(
+            {took.block_index, at, m->address.user_id.bytes});
+        out.fixings[{mine.user_id, mine.node_index}].push_back({mine.block_index, at, took.user_id.bytes});
+    }
+    for (auto& [branch, v] : out.fixings) {
+        (void)branch;
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            return a.index != b.index ? a.index < b.index : a.at < b.at;
+        });
     }
     for (auto& [branch, v] : out.witnessed_at) {
         (void)branch;

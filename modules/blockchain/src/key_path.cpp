@@ -140,8 +140,19 @@ std::vector<Block> births_of(const IStorage& storage, const UserId& chain, NodeI
         if (idx == 0) continue;
         const Node         n = storage.get_node(chain, idx);
         const BlockAddress at{chain, (idx - 1) / 2, n.birth.index};
-        out.push_back(storage.has_block(at) ? storage.get_block(at)
-                                            : storage.get_external_block(at));
+        if (storage.has_block(at)) {
+            out.push_back(storage.get_block(at));
+            continue;
+        }
+        // Another chain's: the birth this node names, of a fork too (sync.md §10.11.3).
+        bool found = false;
+        for (Block& b : storage.external_blocks_at(at))
+            if (Crypto::hash_block(b) == n.birth.hash) {
+                out.push_back(std::move(b));
+                found = true;
+                break;
+            }
+        if (!found) throw BlockNotFoundError(at);
     }
     return out;
 }
@@ -172,13 +183,14 @@ KeyPath KeyPathCert::build(const IStorage& storage, const UserId& chain, NodeInd
                     const ReplacementPayload p =
                         Serializer::decode_replacement_payload(c.payload.data(), c.payload.size());
                     const BlockAddress& at = p.record_address;
-                    if (storage.has_block(at) || storage.has_external_block(at)) {
-                        Block rec = storage.has_block(at) ? storage.get_block(at)
-                                                          : storage.get_external_block(at);
+                    const std::vector<Block> there = storage.has_block(at)
+                        ? std::vector<Block>{storage.get_block(at)}
+                        : storage.external_blocks_at(at);   // a fork of the author's branch too
+                    for (const Block& rec : there) {
                         const bool known = std::any_of(kp.records.begin(), kp.records.end(),
                             [&](const Block& r) { return r.address == rec.address; });
                         if (!known && Crypto::hash_block(rec) == p.record_hash)
-                            kp.records.push_back(std::move(rec));
+                            kp.records.push_back(rec);
                     }
                 } catch (const SerializationError&) {}         // the reader refuses it anyway
             }

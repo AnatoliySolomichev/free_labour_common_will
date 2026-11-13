@@ -965,6 +965,39 @@ void revoke_after(Chain& chain, const Block& last, AggregatorStorage& storage) {
                            Serializer::encode(RevocationCert::build(*chain.storage, rev.address)));
 }
 
+// Кто закрепил блок (sync.md §10.11.4): половина инициатора — словом отвечающего,
+// блок перед ответом — словом инициатора; время — время слияния. Агрегатор
+// отдаёт это по ветке, и хозяин без своей копии узнаёт свои блоки по тем, с кем
+// сливался сам.
+TEST(BranchKeys, AMergeTellsWhoFixedTheBlock) {
+    Chain      a("fixing_a"), b("fixing_b");
+    const auto db = std::filesystem::temp_directory_path() / "bc_branch_keys_fixing_db";
+    std::filesystem::remove_all(db);
+    {
+        AggregatorStorage storage(db);
+        const MergedPair  m     = merged(a, b, storage);
+        const auto        deals = read_deals(storage);
+        const auto        fa    = deals.fixings.find({a.uid, kLeaf});
+        ASSERT_NE(fa, deals.fixings.end());
+        ASSERT_EQ(fa->second.size(), 1u);
+        EXPECT_EQ(fa->second[0].index, m.half.address.block_index);
+        EXPECT_EQ(fa->second[0].by, b.uid.bytes);
+        EXPECT_EQ(fa->second[0].at, m.half.timestamp_claimed);
+        const auto fb = deals.fixings.find({b.uid, kLeaf});
+        ASSERT_NE(fb, deals.fixings.end());
+        EXPECT_EQ(fb->second[0].index, m.b0.address.block_index);
+        EXPECT_EQ(fb->second[0].by, a.uid.bytes);
+
+        Live agg(storage, 18975);
+        const auto res = agg.cli.Get("/witnessed/" + hex(a.uid.bytes) + "/" + std::to_string(kLeaf));
+        ASSERT_TRUE(res && res->status == 200);
+        EXPECT_NE(res->body.find("\"index\":" + std::to_string(m.half.address.block_index)),
+                  std::string::npos);
+        EXPECT_NE(res->body.find(hex(b.uid.bytes)), std::string::npos);
+    }
+    std::filesystem::remove_all(db);
+}
+
 // Слияние — два блока, по одному в ветке каждой стороны (blockchain.md §6.4):
 // слово каждой стоит на своём месте, и отзыв режет его по этому месту. Ответ
 // вора перестаёт что-либо закреплять, как только хозяин провёл линию мимо него.

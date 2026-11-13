@@ -149,14 +149,23 @@ public:
                             const std::vector<Block>& more) const;
 
     // Whether a birth stands under a revocation of the parent (rule 6): on the
-    // owner's line it names; with no line named nothing stands yet.
+    // owner's line it names, or past it signed by the replacement it named —
+    // that replacement's epoch (rule 9); with no line named nothing stands yet.
     bool birth_stands(const Block& birth, const RevocationState& st) const;
 
     // blockchain.md §6.7 rule 6: true if any edge on the path root→node was created under a
     // revoked parent key: its birth lies off the owner's line.
-    // Throws: NodeNotFoundError.
+    // Throws: NodeNotFoundError, BlockNotFoundError (a birth not here).
     bool node_invalidated_by_revocation(
         const UserId& user_id, NodeIndex node_index) const;
+
+    // The node in force at a place of a tree (sync.md §10.11.3): of the births
+    // there, in the order they came (IStorage::nodes_at), the first that stands —
+    // no word on the parent, or the birth on the owner's line the parent's
+    // revocation names (rule 6) — under a parent that stands itself, up to the
+    // root. nullopt — none stands, or the path is not here. Until an ancestor
+    // names the parent's line, the first that came stands.
+    std::optional<Node> standing_node(const UserId& user_id, NodeIndex index) const;
 
     // blockchain.md §6.7 rule 11 — the acceptance-time check: match a partner's branch tip
     // against local revocation knowledge (own records + imported certificates).
@@ -172,9 +181,21 @@ public:
 private:
     // REVOCATION records targeting `target`, from the storage index, filtered by
     // ancestry and author validity (blockchain.md §6.7 rule 10), ordered root-most first, then
-    // by block index.
+    // by block index. Of two records on one number of an author's branch — a
+    // fork of it, both kept (sync.md §10.11.3) — the first that counts.
     std::vector<std::pair<BlockAddress, RevocationPayload>> collect_revocations(
         const UserId& user_id, NodeIndex target) const;
+
+    // The record on `addr` that counts for `target`: the first, in the order
+    // the blocks came, that is a REVOCATION of `target` and passes rule 10.
+    std::optional<Block> counting_record_at(const BlockAddress& addr, NodeIndex target) const;
+
+    // Every block at an address: the own one, or the other chain's blocks there
+    // in the order they came (IStorage::external_blocks_at).
+    std::vector<Block> blocks_at(const BlockAddress& addr) const;
+
+    // The block at `addr` whose hash is `hash`, own or another chain's.
+    std::optional<Block> block_with_hash(const BlockAddress& addr, const Hash& hash) const;
 
     // The records of the winning (highest) ancestor, in its branch order.
     std::vector<std::pair<BlockAddress, RevocationPayload>> winning_records(

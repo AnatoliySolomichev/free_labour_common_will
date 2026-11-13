@@ -503,9 +503,16 @@ struct RevFetchResult {
 // Pull the chain's revocation certificates from the warehouse, verify each
 // autonomously (the warehouse is untrusted) and import the good ones: path
 // nodes + the REVOCATION block (external) feed the local revocation index.
+// Another birth at a known place, another record on a known number — a fork
+// of the tree or of the author's branch — is kept beside the first, not
+// dropped (sync.md §10.11.3): which one counts is the owner's line to say. The
+// births and key changes of each path come along — a birth is how a reader
+// tells which of two stands. Of the reader's own chain no node is taken: its
+// tree is its own (`own`).
 static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
                                                const UserId& chain,
-                                               const std::string& via) {
+                                               const std::string& via,
+                                               const UserId* own = nullptr) {
     RevFetchResult r{};
     httplib::Client cli(via);  // scheme-aware: plain host:port, http:// or https://
     cli.set_connection_timeout(5);
@@ -543,12 +550,12 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
             if (!(cert.block.address.user_id == chain))
                 throw RevocationError("certificate belongs to another chain");
 
-            for (const auto& node : KeyPathCert::nodes(cert.path))
-                if (!storage.has_node(chain, node.index))
-                    storage.put_node(chain, node);
-            if (!storage.has_block(cert.block.address) &&
-                !storage.has_external_block(cert.block.address))
-                storage.put_external_block(cert.block);
+            if (!own || !(*own == chain))
+                for (const auto& node : KeyPathCert::nodes(cert.path)) storage.keep_node(chain, node);
+            for (const auto* blocks : {&cert.path.births, &cert.path.changes, &cert.path.records})
+                for (const Block& b : *blocks)
+                    if (!storage.has_block(b.address)) storage.keep_external_block(b);
+            if (!storage.has_block(cert.block.address)) storage.keep_external_block(cert.block);
 
             r.touched.insert(RevocationCert::payload(cert).revoked_node_index);
             ++r.imported;
@@ -665,13 +672,11 @@ static bool signed_by_branch(Context& ctx, const std::string& via, const Block& 
         if (revoked->replacement_pubkey && by(*revoked->replacement_pubkey)) return true;
         if (!revoked->last_good || !on_owner_line(b, *revoked->last_good, via)) return false;
     }
-    bool local = true;
-    for (const NodeIndex idx : path_indices(node))
-        if (!ctx.storage.has_node(chain, idx)) {
-            local = false;
-            break;
-        }
-    if (local && by(ctx.storage.get_node(chain, node).working_pubkey)) return true;
+    // The node in force at this place of the tree (sync.md §10.11.3): of the
+    // births here, the first that stands — a birth off its parent's named line
+    // signs nothing (blockchain.md §6.7 rule 6).
+    if (const auto st = ctx.validator.standing_node(chain, node); st && by(st->working_pubkey))
+        return true;
     // The branch's path, asked once per process; the key at this block is the
     // node's, carried through the key changes before it.
     static std::map<std::pair<UserId, NodeIndex>, std::optional<KeyPath>> asked;
@@ -687,8 +692,14 @@ static bool signed_by_branch(Context& ctx, const std::string& via, const Block& 
                 const KeyPath kp = Serializer::decode_key_path(
                     reinterpret_cast<const uint8_t*>(res->body.data()), res->body.size());
                 if (KeyPathCert::verify(kp) == chain && KeyPathCert::node(kp) == node) {
-                    for (const Node& n : KeyPathCert::nodes(kp))
-                        if (!ctx.storage.has_node(chain, n.index)) ctx.storage.put_node(chain, n);
+                    // Another birth at a known place lies beside the first (sync.md §10.11.3).
+                    if (!(chain == ctx.user_id)) {
+                        for (const Node& n : KeyPathCert::nodes(kp)) ctx.storage.keep_node(chain, n);
+                        for (const auto* blocks : {&kp.births, &kp.changes, &kp.records})
+                            for (const Block& pb : *blocks)
+                                if (!ctx.storage.has_block(pb.address))
+                                    ctx.storage.keep_external_block(pb);
+                    }
                     got = kp;
                 }
             } catch (const std::exception&) {}   // a path that does not check: none
@@ -696,11 +707,25 @@ static bool signed_by_branch(Context& ctx, const std::string& via, const Block& 
         it = asked.emplace(std::make_pair(chain, node), got).first;
     }
     if (it != asked.end() && it->second) {
+        // The path's birth must be the one in force here: a birth beside another
+        // that stands is not this place's until an ancestor names the parent's
+        // line. The word may be on the warehouse and not here yet — the chain's
+        // revocations, once per process.
+        const Node mine = KeyPathCert::nodes(*it->second).back();
+        auto       st   = ctx.validator.standing_node(chain, node);
+        static std::set<UserId> refreshed;
+        if (!(chain == ctx.user_id) && !(st && st->birth == mine.birth) && !via.empty() &&
+            refreshed.insert(chain).second) {
+            fetch_import_revocations(ctx.storage, chain, via, &ctx.user_id);
+            st = ctx.validator.standing_node(chain, node);
+        }
         // The key at this block's place: the node's, carried through the key
         // changes before it (blockchain.md §7.5).
-        try {
-            if (by(KeyPathCert::key_at(*it->second, node, b.address.block_index))) return true;
-        } catch (const std::exception&) {}
+        if (chain == ctx.user_id || (st && st->birth == mine.birth)) {
+            try {
+                if (by(KeyPathCert::key_at(*it->second, node, b.address.block_index))) return true;
+            } catch (const std::exception&) {}
+        }
     }
     return revoked && revoked->replacement_pubkey && by(*revoked->replacement_pubkey);
 }
@@ -6585,7 +6610,7 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
 
     // Freshness (blockchain.md §6.7 rule 11, sync.md §10.3): refresh the peer's revocations
     // from the same aggregator before opening a bilateral act.
-    const auto rf = fetch_import_revocations(ctx.storage, peer, via);
+    const auto rf = fetch_import_revocations(ctx.storage, peer, via, &ctx.user_id);
     if (rf.imported > 0)
         std::cerr << "peer revocations refreshed: " << rf.imported
                   << " certificate(s)\n";
@@ -8464,7 +8489,7 @@ static int answer_offer(const fs::path& data_dir, const std::string& via, const 
     // before accepting value — the zones apply at acceptance time.
     UserId sender{};
     sender.bytes = src.chain;
-    fetch_import_revocations(ctx.storage, sender, via);
+    fetch_import_revocations(ctx.storage, sender, via, &ctx.user_id);
     // Only a block its branch signed is an offer at all (sync.md §10.10) — the
     // revocations just refreshed name a replacement key, if any.
     if (!signed_by_branch(ctx, via, block))
@@ -10404,7 +10429,17 @@ static bool post_revocation_cert(const std::string& via, const UserId& chain,
 // One line to recognize a block by: what it says, or what kind it is.
 static std::string block_gist(const Block& b) {
     switch (b.type) {
-        case BlockType::MERGE:        return "[слияние]";
+        case BlockType::MERGE:
+            // Whom with: the half names the partner's block it took — chain,
+            // branch, number (blockchain.md §6.4). That it took place proves the
+            // partner's answer, not this half alone (sync.md §10.11.4).
+            try {
+                const MergePayload mp =
+                    Serializer::decode_merge_payload(b.payload.data(), b.payload.size());
+                return "[слияние с " + to_hex(mp.partner_last_address.user_id.bytes).substr(0, 12) +
+                       "… ветка " + std::to_string(mp.partner_last_address.node_index) + " №" +
+                       std::to_string(mp.partner_last_address.block_index) + "]";
+            } catch (const std::exception&) { return "[слияние]"; }
         case BlockType::KEY_ROTATION: return "[смена ключа]";
         case BlockType::REVOCATION:   return "[отзыв]";
         case BlockType::BIRTH:        return "[рождение]";
@@ -10516,20 +10551,57 @@ static int cmd_revoke_blocks(const fs::path& data_dir, int argc, char** argv) {
         } catch (const records::json::JsonError&) {}
     }
 
+    // Which blocks merges fixed, when and with whom (sync.md §10.11.4): a block
+    // existed by the time a partner's merge fixed it or any block after it. The
+    // date in a block is its author's word — a thief writes any.
+    struct Fixing { BlockIndex index; int64_t at; std::string by; };
+    std::vector<Fixing> fixings;
+    if (const auto res = cli.Get("/witnessed/" + to_hex(uid.bytes) + "/" + std::to_string(node));
+        res && res->status == 200) {
+        try {
+            const auto v = records::json::Reader(res->body).read();
+            if (const auto* arr = v.is_object() ? jarr(v.object, "fixings") : nullptr)
+                for (const auto& f : arr->array)
+                    if (f.is_object())
+                        fixings.push_back({static_cast<BlockIndex>(jnum(f.object, "index")),
+                                           static_cast<int64_t>(jnum(f.object, "at")),
+                                           jstr(f.object, "by")});
+        } catch (const records::json::JsonError&) {}
+    }
+    // The branch as it stands there, read first: a fixing of block j fixes
+    // block i only along prev_hash — no break between them.
+    std::vector<Block> line;
+    std::vector<bool>  breaks;
+    const auto fixed = [&](BlockIndex i) -> std::optional<Fixing> {
+        std::optional<Fixing> best;                         // the earliest at or after i
+        for (const Fixing& f : fixings) {
+            if (f.index < i || f.index >= line.size()) continue;
+            bool linked = true;
+            for (BlockIndex k = i + 1; k <= f.index && linked; ++k) linked = !breaks[k];
+            if (linked && (!best || f.at < best->at)) best = f;
+        }
+        return best;
+    };
+    std::cout << "Дата — та, что написал автор блока. «Закреплён» — когда блок доказуемо уже был:\n"
+                 "время слияния, которое подтвердил партнёр, и цепь партнёра. Своё узнают по тем,\n"
+                 "с кем сливались сами.\n\n";
+
     const auto show = [&](const Block& b, const std::string& lead, bool breaks) {
         const Hash          h    = Crypto::hash_block(b);
         const BlockAddress& a    = b.address;
         const bool          here = storage.has_block(a) &&
                                    Crypto::hash_block(storage.get_block(a)) == h;
+        const auto          f    = lead.empty() ? fixed(a.block_index) : std::nullopt;
         std::cout << lead << "#" << a.block_index << "  " << utc_minute(b.timestamp_claimed)
                   << "  " << block_gist(b) << (here ? "  (есть в этой базе)" : "")
-                  << (breaks ? "  (не продолжает блок выше)" : "") << "\n"
-                  << std::string(lead.size(), ' ') << "  " << to_hex(h.bytes) << "\n";
+                  << (breaks ? "  (не продолжает блок выше)" : "") << "\n";
+        if (f)
+            std::cout << std::string(lead.size(), ' ') << "  закреплён " << utc_minute(f->at)
+                      << " слиянием с " << f->by.substr(0, 12) << "…\n";
+        std::cout << std::string(lead.size(), ' ') << "  " << to_hex(h.bytes) << "\n";
     };
 
-    std::optional<Hash> above;
-    BlockIndex i = 0;
-    for (;; ++i) {
+    for (BlockIndex i = 0;; ++i) {
         const auto res = cli.Get("/blocks/" + to_hex(uid.bytes) + "/" + std::to_string(node) +
                                  "/" + std::to_string(i));
         if (!res) {
@@ -10548,8 +10620,12 @@ static int cmd_revoke_blocks(const fs::path& data_dir, int argc, char** argv) {
             std::cerr << "агрегатор отдал на №" << i << " блок с другим адресом\n";
             return 1;
         }
-        show(b, "", above.has_value() && b.prev_hash != *above);
-        above = Crypto::hash_block(b);
+        breaks.push_back(!line.empty() && b.prev_hash != Crypto::hash_block(line.back()));
+        line.push_back(b);
+    }
+    BlockIndex i = 0;
+    for (; i < line.size(); ++i) {
+        show(line[i], "", breaks[i]);
         if (const auto it = rivals.find(i); it != rivals.end()) {
             Ref ref{};
             ref.chain = uid.bytes;
@@ -10814,8 +10890,10 @@ static int cmd_revoke_fetch(const fs::path& data_dir, int argc, char** argv) {
 
     LmdbStorage storage(data_dir / "db");
     Validator   validator(storage);
+    std::optional<UserId> own;
+    try { own = load_user_id(data_dir); } catch (const std::exception&) {}   // no identity yet: none
 
-    const auto r = fetch_import_revocations(storage, chain, via);
+    const auto r = fetch_import_revocations(storage, chain, via, own ? &*own : nullptr);
     if (!r.reachable) {
         std::cerr << "aggregator unreachable or error: " << via << "\n";
         return 1;

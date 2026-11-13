@@ -2120,6 +2120,41 @@ void AggregatorServer::setup_routes() {
     // One deal as an offer (economy.md §4.4, records.md §11.13): its term, the
     // seller's answer that counted, and every portion with its bill — what the
     // buyer reads to learn the outcome and the seller to check the paper.
+    // ── GET /witnessed/:chain/:node ──────────────────────────────────────────
+    // Which blocks of a branch merges fixed, when and with whom
+    // (blockchain.md §5.2, sync.md §10.11.4): each merge with its answer, the index of the block
+    // it fixes, the merge time — now by the responder's clock — and the partner
+    // whose half stands for it. A block existed by then, and so did every block
+    // before it. Merges written with a stolen key past the owner's line do not
+    // count (blockchain.md §6.7 rule 12).
+    svr.Get("/witnessed/:chain/:node", [&](const httplib::Request& req,
+                                           httplib::Response& res) {
+        const auto ch = hex_to_hash(req.path_params.at("chain"));
+        if (!ch) { res.status = 400; return; }
+        uint32_t node = 0;
+        try { node = static_cast<uint32_t>(std::stoul(req.path_params.at("node"))); }
+        catch (...) { res.status = 400; return; }
+        UserId chain{};
+        chain.bytes = ch->bytes;
+        try {
+            const auto  table = deals_on_table(storage_);
+            std::string body  = "{\"fixings\":[";
+            if (const auto it = table->fixings.find({chain, node}); it != table->fixings.end())
+                for (std::size_t i = 0; i < it->second.size(); ++i) {
+                    const auto& f = it->second[i];
+                    body += std::string(i ? "," : "") + "{\"index\":" + std::to_string(f.index)
+                          + ",\"at\":" + std::to_string(f.at) + ",\"by\":\"" + to_hex(f.by)
+                          + "\"}";
+                }
+            body += "]}";
+            res.set_content(body, "application/json");
+        } catch (const std::exception& e) {
+            res.status = 500;
+            res.set_content(std::string("{\"error\":\"") + json_escape(e.what()) + "\"}",
+                            "application/json");
+        }
+    });
+
     svr.Get("/deal/:chain/:hash", [&](const httplib::Request& req,
                                       httplib::Response& res) {
         const auto chain = hex_to_hash(req.path_params.at("chain"));
