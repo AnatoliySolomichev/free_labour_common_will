@@ -402,6 +402,91 @@ public:
 
 ---
 
+## 8а. `KeyedTree` — дерево по ключам
+
+Дерево, в котором место листа задано битами ключа, а узел несёт хеш и число листьев (`blockchain.md §5.5` — определение, проверки, кодек и проверочные корни). Только структура в памяти: хранение, сеть и блоки — у сводки и отсечки. Заголовок — `keyed_tree.h`.
+
+```cpp
+namespace blockchain {
+
+struct KeyedRec {
+    Hash     hash{};      // нули у пустого узла
+    uint64_t count = 0;
+    bool empty() const noexcept { return count == 0; }
+    bool operator==(const KeyedRec& o) const noexcept;
+};
+
+struct KeyedEntry {
+    std::vector<uint8_t> key;     // key_bits / 8 байт
+    Hash                 value;
+};
+
+struct KeyedProof {
+    std::vector<KeyedRec> siblings;          // от листа к корню
+};
+
+struct KeyedAbsence {
+    std::optional<KeyedEntry> other;         // лист с другим ключом; нет — упёрлись в пустой узел
+    std::vector<KeyedRec>     siblings;      // от точки остановки к корню
+};
+
+class KeyedTree {
+public:
+    // Бросает: InvalidArgumentError (key_bits не кратно 8 или 0, длина ключа, повтор ключа)
+    KeyedTree(std::vector<KeyedEntry> entries, std::size_t key_bits);
+
+    KeyedRec    root() const noexcept;
+    std::size_t size() const noexcept;
+
+    // Нет ключа в дереве — пусто. Бросает: InvalidArgumentError (длина ключа)
+    std::optional<KeyedProof> prove(const std::vector<uint8_t>& key) const;
+    // Бросает: InvalidArgumentError, если ключ в дереве есть или другой длины
+    KeyedAbsence prove_absent(const std::vector<uint8_t>& key) const;
+    // Запись на месте index (число записей с меньшим ключом) и её путь.
+    // Бросает: InvalidArgumentError, если index >= size()
+    std::pair<KeyedEntry, KeyedProof> at(uint64_t index) const;
+    // Узел по началу ключа: prefix — биты от корня, пустой — корень. Начало
+    // длиннее глубины листа даёт этот лист, если ключ его продолжает, иначе
+    // пустой узел. Бросает: InvalidArgumentError (начало длиннее key_bits)
+    KeyedRec node(const std::vector<bool>& prefix) const;
+
+    // Проверки без дерева: ими пользуется читатель.
+    static KeyedRec leaf_rec(const KeyedEntry& entry) noexcept;
+    // Формула узла из двух и более записей; число переходит через 2^64 по
+    // модулю — verify и verify_absent такие суммы отвергают.
+    static KeyedRec combine(const KeyedRec& left, const KeyedRec& right) noexcept;
+    static bool verify(const KeyedEntry& entry, const KeyedProof& proof,
+                       const KeyedRec& root, std::size_t key_bits) noexcept;
+    static bool verify_absent(const std::vector<uint8_t>& key, const KeyedAbsence& absence,
+                              const KeyedRec& root, std::size_t key_bits) noexcept;
+    // Сумма чисел у соседей слева; путь против корня не проверяет — это verify.
+    static std::optional<uint64_t> index_of(const KeyedEntry& entry, const KeyedProof& proof,
+                                            std::size_t key_bits) noexcept;
+};
+
+} // namespace blockchain
+```
+
+У `KeyedEntry`, `KeyedProof`, `KeyedAbsence` есть сравнение `==`.
+
+**Как держится в памяти.** Записи хранятся отсортированными по ключу в одном буфере. Узлы с двумя непустыми детьми хранятся явно — их на один меньше, чем записей, — каждый вместе с узлом в голове своей цепочки (цепочка — узлы с пустым соседом между ним и его родителем); узлы внутри цепочки пересчитываются на лету. Поэтому `prove`, `prove_absent`, `at` и `node` идут столько шагов, какова глубина, и не пересчитывают дерево. Замер на отладочной сборке: миллион записей с ключами по 256 бит строится за 3,9 с, средняя глубина листа — 21.
+
+**Кодек** (`Serializer`, `blockchain.md §5.5`):
+
+```cpp
+static std::vector<uint8_t> encode(const KeyedRec& rec);         // [hash, count] или null
+static std::vector<uint8_t> encode(const KeyedProof& proof);     // массив узлов
+static std::vector<uint8_t> encode(const KeyedAbsence& absence); // [null | [key, value], узлы]
+// Один вид у значения: [hash, 0] и лишние байты — SerializationError
+static KeyedRec     decode_keyed_rec    (const uint8_t* data, size_t len);
+static KeyedProof   decode_keyed_proof  (const uint8_t* data, size_t len);
+static KeyedAbsence decode_keyed_absence(const uint8_t* data, size_t len);
+```
+
+Пустой узел с ненулевым хешем закодировать нельзя: `encode` бросает `SerializationError`.
+
+---
+
 ## 9. `IStorage` / `LmdbStorage` — хранилище
 
 ### 9.1. Интерфейс `IStorage`
@@ -902,6 +987,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.12** — дерево по ключам (решение участника 2026-11-14, `blockchain.md §5.5`): `KeyedTree`, `KeyedRec`, `KeyedEntry`, `KeyedProof`, `KeyedAbsence` (раздел 8а); кодек узла, пути и отсутствия в `Serializer`.
 - **v0.11** — счётчик HLL снят (решение участника 2026-11-14, `blockchain.md §11.12`): `HllSketch` удалён; `MergeSnapshot` — один `merkle_root`, без `hll`, `sketch_hash()`, `estimate()`; `MergePayload` без `hll_hash`; `write_half` и `check_partner_half` работают с одним корнем.
 - **v0.10** — печать паролем (решение участника 2026-11-13, `blockchain.md §4.5`): `Crypto::seal`, `Crypto::open_sealed`, `Crypto::Strength`.
 - **v0.9** — уступка мест рядом: `keep_external_block` и `keep_node` с правилом уступки; `Validator::owners_block`, `Validator::node_stands`; сменённый ключ замены признаётся в правилах 6 и 10 (`sync.md §10.11.3`).

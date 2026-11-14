@@ -206,6 +206,26 @@ void enc_tip(Buf& out, const BranchTipInfo& t) {
     w_uint(out, 5); enc_key_path(out, t.path);
 }
 
+// Keyed tree (blockchain.md §5.5). The empty node has one form — null.
+constexpr uint8_t kCborNull = 0xF6;
+
+void enc_keyed_rec(Buf& out, const KeyedRec& r) {
+    if (r.count == 0) {
+        if (r.hash != Hash::zero())
+            throw SerializationError("KeyedRec: the empty node has the zero hash");
+        out.push_back(kCborNull);
+        return;
+    }
+    w_arr(out, 2);
+    w_fixed(out, r.hash.bytes);
+    w_uint(out, r.count);
+}
+
+void enc_keyed_recs(Buf& out, const std::vector<KeyedRec>& recs) {
+    w_arr(out, recs.size());
+    for (const auto& r : recs) enc_keyed_rec(out, r);
+}
+
 // ── CBOR reader ───────────────────────────────────────────────────────────────
 
 class CborReader {
@@ -300,6 +320,18 @@ public:
 
     template<size_t N>
     void r_fixed(std::array<uint8_t, N>& arr) { r_bytes_exact(arr.data(), N); }
+
+    // Consumes a CBOR null (0xF6) if it comes next.
+    bool r_null() {
+        need(1);
+        if (data_[pos_] != 0xF6) return false;
+        ++pos_;
+        return true;
+    }
+
+    void expect_end() const {
+        if (pos_ != size_) throw SerializationError("CBOR: trailing bytes");
+    }
 
 private:
     const uint8_t* data_;
@@ -507,6 +539,25 @@ BranchTipInfo dec_tip(CborReader& r) {
     return t;
 }
 
+KeyedRec dec_keyed_rec(CborReader& r) {
+    KeyedRec rec{};
+    if (r.r_null()) return rec;
+    if (r.r_arr() != 2) throw SerializationError("KeyedRec: expected [hash, count] or null");
+    r.r_fixed(rec.hash.bytes);
+    rec.count = r.r_uint();
+    if (rec.count == 0)
+        throw SerializationError("KeyedRec: the empty node is written as null");
+    return rec;
+}
+
+std::vector<KeyedRec> dec_keyed_recs(CborReader& r) {
+    const uint64_t n = r.r_arr();
+    std::vector<KeyedRec> out;
+    out.reserve(static_cast<size_t>(std::min<uint64_t>(n, 4096)));
+    for (uint64_t i = 0; i < n; ++i) out.push_back(dec_keyed_rec(r));
+    return out;
+}
+
 } // namespace (anonymous)
 
 // ── Public Serializer methods ─────────────────────────────────────────────────
@@ -612,6 +663,58 @@ KeyPath Serializer::decode_key_path(const uint8_t* data, size_t len) {
 
 FraudProofData Serializer::decode_fraud_proof(const uint8_t* data, size_t len) {
     CborReader r(data, len); return dec_fraud_proof(r);
+}
+
+std::vector<uint8_t> Serializer::encode(const KeyedRec& rec) {
+    Buf out; enc_keyed_rec(out, rec); return out;
+}
+
+std::vector<uint8_t> Serializer::encode(const KeyedProof& proof) {
+    Buf out; enc_keyed_recs(out, proof.siblings); return out;
+}
+
+std::vector<uint8_t> Serializer::encode(const KeyedAbsence& absence) {
+    Buf out;
+    w_arr(out, 2);
+    if (absence.other.has_value()) {
+        w_arr(out, 2);
+        w_bytes(out, absence.other->key.data(), absence.other->key.size());
+        w_fixed(out, absence.other->value.bytes);
+    } else {
+        out.push_back(kCborNull);
+    }
+    enc_keyed_recs(out, absence.siblings);
+    return out;
+}
+
+KeyedRec Serializer::decode_keyed_rec(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    KeyedRec rec = dec_keyed_rec(r);
+    r.expect_end();
+    return rec;
+}
+
+KeyedProof Serializer::decode_keyed_proof(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    KeyedProof p{dec_keyed_recs(r)};
+    r.expect_end();
+    return p;
+}
+
+KeyedAbsence Serializer::decode_keyed_absence(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    if (r.r_arr() != 2) throw SerializationError("KeyedAbsence: expected [other, siblings]");
+    KeyedAbsence a{};
+    if (!r.r_null()) {
+        if (r.r_arr() != 2) throw SerializationError("KeyedAbsence: other is [key, value] or null");
+        KeyedEntry e{};
+        e.key = r.r_bytes();
+        r.r_fixed(e.value.bytes);
+        a.other = std::move(e);
+    }
+    a.siblings = dec_keyed_recs(r);
+    r.expect_end();
+    return a;
 }
 
 } // namespace blockchain
