@@ -292,6 +292,27 @@ TEST_F(MergeDialogueTest, GarbageAndTamperedMessagesFail) {
     }
 }
 
+// Envelope version 3 since 2026-11-14: the snapshot is the root alone
+// (blockchain.md §11.12). A message of version 2 — a client from before, whose
+// snapshot carries the counter's registers — fails the dialogue with a reason.
+TEST_F(MergeDialogueTest, AVersionTwoMessageFailsWithAReason) {
+    alice_->append_block(0x01, 1'000LL);
+    bob_->append_block(0x02, 1'000LL);
+    MergeDialogue a = alice_->dialogue(2'000LL);
+    auto offer = a.start();
+    ASSERT_EQ(offer.size(), 1u);
+    ASSERT_GE(offer[0].size(), 2u);
+    EXPECT_EQ(offer[0][0], 0x83);                 // array(3)
+    EXPECT_EQ(offer[0][1], 0x03);                 // version 3
+
+    std::vector<uint8_t> old = offer[0];
+    old[1] = 0x02;
+    MergeDialogue b = bob_->dialogue(2'000LL);
+    EXPECT_TRUE(b.on_message(old.data(), old.size()).empty());
+    EXPECT_TRUE(b.failed());
+    EXPECT_NE(b.error().find("unsupported version"), std::string::npos) << b.error();
+}
+
 TEST_F(MergeDialogueTest, OfferToAnotherInitiatorFails) {
     alice_->append_block(0x01, 1'000LL);
     bob_->append_block(0x02, 1'000LL);

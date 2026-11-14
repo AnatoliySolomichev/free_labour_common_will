@@ -35,7 +35,10 @@ using wire::CborReader;
 using wire::put_bstr;
 using wire::put_head;
 
-constexpr uint64_t WIRE_VERSION = 2;
+// 3 since 2026-11-14: the snapshot is the root alone (blockchain.md §11.12).
+// 2 carried the counter's registers in the snapshot; 1 — co-signatures,
+// before 2026-10-30. A message of another version fails the dialogue.
+constexpr uint64_t WIRE_VERSION = 3;
 
 enum class MsgType : uint8_t { OFFER = 1, ACCEPT = 2, HALF = 3, ANSWER = 4 };
 

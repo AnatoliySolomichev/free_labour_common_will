@@ -188,11 +188,24 @@ struct MergePayload {
     BlockAddress partner_last_address;  // что взято: вершина партнёра, у ответчика — половина инициатора
     Hash         partner_last_hash;     // хеш взятого блока
     Timestamp    merge_timestamp;       // UTC, время слияния по часам автора
-    Hash         merkle_root;           // обязательства снимка (blockchain.md §6.5.1)
-    Hash         hll_hash;
+    Hash         merkle_root;           // обязательство снимка (blockchain.md §6.5.1)
     uint32_t     validated_depth;       // само-декларированная глубина (blockchain.md §6.5.5)
 };
 ```
+
+CBOR — карта из ключей 0, 1, 2, 3, 5 в порядке полей. Ключ 4 — `hll_hash`, отпечаток счётчика HLL — снят 2026-11-14 и не переиспользуется (blockchain.md §11.12): `decode_merge_payload` читает и карту из шести ключей старых блоков, отбрасывая ключ 4; payload хранится байтами, поэтому отпечатки старых блоков не меняются.
+
+Снимок, которым стороны обмениваются (blockchain.md §6.5.1), — один корень:
+
+```cpp
+struct MergeSnapshot {
+    Hash merkle_root;
+    static MergeSnapshot leaf(const ExternalRef& ref);                    // лист над блоком
+    static MergeSnapshot merge(const MergeSnapshot& a, const MergeSnapshot& b); // порядок детей — по байтам корней
+};
+```
+
+CBOR — `{0: merkle_root}`. `decode_snapshot` читает и снимок до 2026-11-14 — `{0: корень, 1: 2048 байт регистров}`, — отбрасывая регистры.
 
 ### 5.6. Payload KEY_ROTATION-блока
 
@@ -620,7 +633,7 @@ public:
                           const KeyPair& own_working_keypair) const;
 
     // Шаг 2: записать свою половину — MERGE-блок сразу за own_tip, берущий partner_tip.
-    // Объединяет снимки, коммитит merkle_root + hll_hash, сохраняет выросший снимок.
+    // Объединяет снимки, коммитит merkle_root, сохраняет выросший снимок.
     // Блок подписан и лежит в ветке сразу; потом к нему ничего не добавляется.
     // Бросает: CryptoError, StorageError, NodeNotFoundError, RevocationError,
     //          ChainIntegrityError (ветка ушла дальше own_tip),
@@ -889,6 +902,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.11** — счётчик HLL снят (решение участника 2026-11-14, `blockchain.md §11.12`): `HllSketch` удалён; `MergeSnapshot` — один `merkle_root`, без `hll`, `sketch_hash()`, `estimate()`; `MergePayload` без `hll_hash`; `write_half` и `check_partner_half` работают с одним корнем.
 - **v0.10** — печать паролем (решение участника 2026-11-13, `blockchain.md §4.5`): `Crypto::seal`, `Crypto::open_sealed`, `Crypto::Strength`.
 - **v0.9** — уступка мест рядом: `keep_external_block` и `keep_node` с правилом уступки; `Validator::owners_block`, `Validator::node_stands`; сменённый ключ замены признаётся в правилах 6 и 10 (`sync.md §10.11.3`).
 - **v0.8** — развилки чужих цепей (решение участника 2026-11-13, `sync.md §10.11.3`): `IStorage::keep_external_block`, `IStorage::external_blocks_at`, `IStorage::keep_node`, `IStorage::nodes_at`, `IStorage::kBeside`; таблицы `external_beside` и `nodes_beside`; `Validator::standing_node`; записи на номере читаются все, считается первая по правилу 10; рождения и записи замены ищутся по отпечатку; `birth_stands` принимает рождение заменой после линии.

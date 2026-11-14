@@ -50,7 +50,7 @@ public:
 
     // Step 2: write own half: a MERGE block right after `own_tip` — the tip sent
     // to the partner — that takes `partner_tip`. Unions the own snapshot with the
-    // partner's, commits the resulting merkle_root + hll_hash into the block, and
+    // partner's, commits the resulting merkle_root into the block, and
     // retains the grown snapshot for the branch. validated_depth is the author's
     // self-declared verification depth (blockchain.md §6.5.5). The block is signed
     // and in the branch on return: nothing is added to it later. An unanswered

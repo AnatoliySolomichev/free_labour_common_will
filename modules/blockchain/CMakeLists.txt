@@ -12,7 +12,6 @@ add_library(blockchain
     src/errors.cpp
     src/serializer.cpp
     src/merkle.cpp
-    src/hll.cpp
     src/merge_snapshot.cpp
     src/fraud.cpp
     src/storage.cpp
@@ -51,7 +50,6 @@ add_executable(blockchain_tests
     tests/test_crypto.cpp
     tests/test_serializer.cpp
     tests/test_merkle.cpp
-    tests/test_hll.cpp
     tests/test_merge_snapshot.cpp
     tests/test_fraud.cpp
     tests/test_storage.cpp
@@ -62,8 +60,13 @@ add_executable(blockchain_tests
     tests/test_merge_session.cpp
 )
 
+# LMDB directly: a storage test writes a record of an old format the way an
+# old build did (test_storage.cpp).
+target_include_directories(blockchain_tests PRIVATE ${LMDB_INCLUDE_DIRS})
+
 target_link_libraries(blockchain_tests PRIVATE
     blockchain
+    ${LMDB_LIBRARIES}
     GTest::gtest_main
     GTest::gmock
 )

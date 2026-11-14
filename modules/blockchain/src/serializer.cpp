@@ -1,6 +1,5 @@
 #include "blockchain/serializer.h"
 #include "blockchain/errors.h"
-#include "blockchain/hll.h"
 #include <array>
 #include <cstring>
 #include <limits>
@@ -108,12 +107,13 @@ void enc_block(Buf& out, const Block& b) {
 }
 
 void enc_merge_payload(Buf& out, const MergePayload& mp) {
-    w_map(out, 6);
+    // Key 4 (the unique-count commitment) retired 2026-11-14 and never reused
+    // (blockchain.md §11.12): new blocks are a map of keys 0, 1, 2, 3, 5.
+    w_map(out, 5);
     w_uint(out, 0); enc_address(out, mp.partner_last_address);
     w_uint(out, 1); w_fixed(out, mp.partner_last_hash.bytes);
     w_uint(out, 2); w_int64(out, mp.merge_timestamp);
     w_uint(out, 3); w_fixed(out, mp.merkle_root.bytes);
-    w_uint(out, 4); w_fixed(out, mp.hll_hash.bytes);
     w_uint(out, 5); w_uint(out, mp.validated_depth);
 }
 
@@ -185,9 +185,9 @@ void enc_fraud_proof(Buf& out, const FraudProofData& d) {
 }
 
 void enc_snapshot(Buf& out, const MergeSnapshot& s) {
-    w_map(out, 2);
+    // Key 1 (the counter's registers) retired 2026-11-14 (blockchain.md §11.12).
+    w_map(out, 1);
     w_uint(out, 0); w_fixed(out, s.merkle_root.bytes);
-    w_uint(out, 1); w_bytes(out, s.hll.registers().data(), HllSketch::REGISTERS);
 }
 
 void enc_tip(Buf& out, const BranchTipInfo& t) {
@@ -368,13 +368,20 @@ Block dec_block(CborReader& r) {
 }
 
 MergePayload dec_merge_payload(CborReader& r) {
-    if (r.r_map() != 6) throw SerializationError("MergePayload: expected 6 fields");
+    const uint64_t n = r.r_map();
+    if (n != 5 && n != 6) throw SerializationError("MergePayload: expected 5 fields");
     MergePayload mp{};
     expect_key(r, 0); mp.partner_last_address = dec_address(r);
     expect_key(r, 1); r.r_fixed(mp.partner_last_hash.bytes);
     expect_key(r, 2); mp.merge_timestamp = r.r_int();
     expect_key(r, 3); r.r_fixed(mp.merkle_root.bytes);
-    expect_key(r, 4); r.r_fixed(mp.hll_hash.bytes);
+    if (n == 6) {
+        // A block written before 2026-11-14 carries key 4: the BLAKE2b of the
+        // HLL registers (blockchain.md §11.12). Its payload stays as signed;
+        // the field is read and dropped.
+        Hash retired{};
+        expect_key(r, 4); r.r_fixed(retired.bytes);
+    }
     expect_key(r, 5); mp.validated_depth = static_cast<uint32_t>(r.r_uint());
     return mp;
 }
@@ -470,13 +477,18 @@ FraudProofData dec_fraud_proof(CborReader& r) {
 }
 
 MergeSnapshot dec_snapshot(CborReader& r) {
-    if (r.r_map() != 2) throw SerializationError("MergeSnapshot: expected 2 fields");
+    const uint64_t n = r.r_map();
+    if (n != 1 && n != 2) throw SerializationError("MergeSnapshot: expected 1 field");
     MergeSnapshot s{};
     expect_key(r, 0); r.r_fixed(s.merkle_root.bytes);
-    expect_key(r, 1);
-    std::array<uint8_t, HllSketch::REGISTERS> regs{};
-    r.r_bytes_exact(regs.data(), HllSketch::REGISTERS);
-    s.hll = HllSketch::from_registers(regs);
+    if (n == 2) {
+        // A snapshot kept before 2026-11-14 — in the snapshots table or in a
+        // manual merge's merge/<leaf>.half — carries key 1: the 2048 HLL
+        // registers (blockchain.md §11.12). Read and dropped.
+        constexpr size_t kRetiredRegisters = 2048;
+        std::array<uint8_t, kRetiredRegisters> retired{};
+        expect_key(r, 1); r.r_bytes_exact(retired.data(), retired.size());
+    }
     return s;
 }
 

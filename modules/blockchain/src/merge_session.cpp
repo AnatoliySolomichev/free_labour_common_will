@@ -92,7 +92,7 @@ void MergeSession::check_partner_half(const Block& half, const BranchTipInfo& ow
         mp.merge_timestamp > now + kClockSlack || mp.merge_timestamp < now - kClockSlack)
         throw TimestampError("partner half: merge time is not now by our clock "
                              "(blockchain.md §9.4)");
-    if (merged.merkle_root != mp.merkle_root || merged.sketch_hash() != mp.hll_hash)
+    if (merged.merkle_root != mp.merkle_root)
         throw ChainIntegrityError("partner half: commits another union of snapshots");
 }
 
@@ -179,7 +179,6 @@ Block MergeSession::write_half(
     mp.partner_last_hash    = partner_tip.tip_hash;
     mp.merge_timestamp      = merge_timestamp;
     mp.merkle_root          = merged.merkle_root;
-    mp.hll_hash             = merged.sketch_hash();
     mp.validated_depth      = validated_depth;
     std::vector<uint8_t> payload = Serializer::encode(mp);
 

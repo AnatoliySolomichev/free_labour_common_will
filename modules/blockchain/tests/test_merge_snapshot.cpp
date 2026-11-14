@@ -1,7 +1,6 @@
 #include "blockchain/merge_snapshot.h"
 #include "blockchain/merkle.h"
 #include <gtest/gtest.h>
-#include <cmath>
 #include <cstdint>
 
 using namespace blockchain;
@@ -28,18 +27,12 @@ static MergeSnapshot fold(uint32_t lo, uint32_t hi) {
     return s;
 }
 
-static double rel_err(uint64_t est, uint64_t truth) {
-    return std::abs(static_cast<double>(est) - static_cast<double>(truth))
-         / static_cast<double>(truth);
-}
-
 // ── leaf ──────────────────────────────────────────────────────────────────────
 
 TEST(MergeSnapshot, LeafRootIsLeafHash) {
     ExternalRef r = make_ref(1, 10, 5);
     MergeSnapshot s = MergeSnapshot::leaf(r);
     EXPECT_EQ(s.merkle_root, MerkleTree::leaf_hash(r));
-    EXPECT_EQ(s.estimate(), 1u);
 }
 
 // ── merge: hierarchical root ──────────────────────────────────────────────────
@@ -54,7 +47,6 @@ TEST(MergeSnapshot, MergeTwoLeavesRootIsCanonicalCombine) {
     MergeSnapshot s = MergeSnapshot::merge(MergeSnapshot::leaf(a),
                                            MergeSnapshot::leaf(b));
     EXPECT_EQ(s.merkle_root, expected);
-    EXPECT_EQ(s.estimate(), 2u);
 }
 
 TEST(MergeSnapshot, MergeIsCommutative) {
@@ -64,22 +56,34 @@ TEST(MergeSnapshot, MergeIsCommutative) {
     MergeSnapshot ab = MergeSnapshot::merge(a, b);
     MergeSnapshot ba = MergeSnapshot::merge(b, a);
     EXPECT_EQ(ab, ba);
-    EXPECT_EQ(ab.sketch_hash(), ba.sketch_hash());
+    EXPECT_EQ(ab.merkle_root, ba.merkle_root);
 }
 
-// ── merge: unique-count via HLL ───────────────────────────────────────────────
-
-TEST(MergeSnapshot, MergeCountsUniqueParticipants) {
-    MergeSnapshot a = fold(0, 100);     // {0..99}
-    MergeSnapshot b = fold(50, 150);    // {50..149}, overlap 50..99
-
-    MergeSnapshot u = MergeSnapshot::merge(a, b);  // union {0..149} = 150 unique
-    EXPECT_LT(rel_err(u.estimate(), 150), 0.10) << "est=" << u.estimate();
+TEST(MergeSnapshot, MergeOfPacketsIsCommutative) {
+    MergeSnapshot a = fold(0, 5);
+    MergeSnapshot b = fold(5, 9);
+    EXPECT_EQ(MergeSnapshot::merge(a, b), MergeSnapshot::merge(b, a));
 }
 
-TEST(MergeSnapshot, SketchHashMatchesInternalHll) {
-    MergeSnapshot s = fold(0, 40);
-    EXPECT_EQ(s.sketch_hash(), s.hll.sketch_hash());
+// The snapshot is the root alone (blockchain.md §11.12): two snapshots differ
+// exactly when their roots do — nothing else rides along.
+TEST(MergeSnapshot, EqualityIsRootEquality) {
+    MergeSnapshot a = fold(0, 3);
+    MergeSnapshot b;
+    b.merkle_root = a.merkle_root;
+    EXPECT_EQ(a, b);
+    b.merkle_root.bytes[0] ^= 1;
+    EXPECT_NE(a, b);
+}
+
+// Merging a packet with itself is not idempotent: the root grows a level, so
+// a repeated merge of the same packets is seen in the root
+// (blockchain.md §11.12, item 3 — what the keyed cut fixes later).
+TEST(MergeSnapshot, SelfMergeGrowsTheRoot) {
+    MergeSnapshot a = fold(0, 2);
+    MergeSnapshot aa = MergeSnapshot::merge(a, a);
+    EXPECT_NE(aa, a);
+    EXPECT_EQ(aa.merkle_root, MerkleTree::combine(a.merkle_root, a.merkle_root));
 }
 
 // ── determinism ───────────────────────────────────────────────────────────────

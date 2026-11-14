@@ -21,7 +21,7 @@ namespace chainsync {
 
 // Raw participant-set cache (sync.md §5).
 //
-// A committed MergeSnapshot carries only the commitment (merkle_root + HLL),
+// A committed MergeSnapshot carries only the commitment (merkle_root),
 // not the leaves themselves. This cache retains what the commitment omits —
 // the leaves, node paths and evidence blocks — so that a FraudProofData
 // (blockchain.md §6.5.6) can be assembled for any cached participant of any

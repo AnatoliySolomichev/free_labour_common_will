@@ -1,6 +1,9 @@
 #include "blockchain/storage.h"
 #include "blockchain/errors.h"
 #include <gtest/gtest.h>
+#include <lmdb.h>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 
 using namespace blockchain;
@@ -240,7 +243,7 @@ TEST_F(StorageTest, SnapshotRoundTripAndOverwrite) {
     auto got = storage_->get_snapshot(uid, leaf);
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, s1);
-    EXPECT_EQ(got->estimate(), 1u);
+    EXPECT_EQ(got->merkle_root, s1.merkle_root);
 
     // Overwrite with a grown snapshot.
     ExternalRef rb{BlockAddress{make_uid(0x02), leaf, 0}, make_hash(0x20)};
@@ -250,7 +253,54 @@ TEST_F(StorageTest, SnapshotRoundTripAndOverwrite) {
     auto got2 = storage_->get_snapshot(uid, leaf);
     ASSERT_TRUE(got2.has_value());
     EXPECT_EQ(*got2, s2);
-    EXPECT_EQ(got2->estimate(), 2u);
+    EXPECT_NE(*got2, s1);
+}
+
+// A snapshot kept before 2026-11-14 is a two-key map: the root and 2048
+// register bytes of the retired counter (blockchain.md §11.12). People have
+// such records in their snapshots table; they read as the root alone.
+TEST_F(StorageTest, SnapshotOfTheOldFormInTheTableReads) {
+    const UserId uid = make_uid(0x01);
+    const NodeIndex leaf = 0x7FFF'FFFFu;
+    const Hash root = make_hash(0x5C);
+
+    std::vector<uint8_t> old = {0xA2, 0x00, 0x58, 0x20};
+    old.insert(old.end(), root.bytes.begin(), root.bytes.end());
+    old.push_back(0x01);
+    old.push_back(0x59); old.push_back(0x08); old.push_back(0x00);   // bstr(2048)
+    old.insert(old.end(), 2048, 0x28);
+
+    // Put the old bytes into the table the way an old build did.
+    storage_.reset();
+    {
+        MDB_env* env = nullptr;
+        ASSERT_EQ(mdb_env_create(&env), MDB_SUCCESS);
+        ASSERT_EQ(mdb_env_set_maxdbs(env, 32), MDB_SUCCESS);
+        ASSERT_EQ(mdb_env_set_mapsize(env, 1u << 30), MDB_SUCCESS);
+        ASSERT_EQ(mdb_env_open(env, db_path_.c_str(), 0, 0600), MDB_SUCCESS);
+        MDB_txn* txn = nullptr;
+        ASSERT_EQ(mdb_txn_begin(env, nullptr, 0, &txn), MDB_SUCCESS);
+        MDB_dbi dbi = 0;
+        ASSERT_EQ(mdb_dbi_open(txn, "snapshots", MDB_CREATE, &dbi), MDB_SUCCESS);
+        std::array<uint8_t, 36> k{};                  // user_id ‖ be32(node)
+        std::copy(uid.bytes.begin(), uid.bytes.end(), k.begin());
+        k[32] = static_cast<uint8_t>(leaf >> 24); k[33] = static_cast<uint8_t>(leaf >> 16);
+        k[34] = static_cast<uint8_t>(leaf >> 8);  k[35] = static_cast<uint8_t>(leaf);
+        MDB_val mk{k.size(), k.data()};
+        MDB_val mv{old.size(), old.data()};
+        ASSERT_EQ(mdb_put(txn, dbi, &mk, &mv, 0), MDB_SUCCESS);
+        ASSERT_EQ(mdb_txn_commit(txn), MDB_SUCCESS);
+        mdb_env_close(env);
+    }
+    storage_ = std::make_unique<LmdbStorage>(db_path_);
+
+    const auto got = storage_->get_snapshot(uid, leaf);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->merkle_root, root);
+
+    // Writing it back stores the new form; it reads the same.
+    storage_->put_snapshot(uid, leaf, *got);
+    EXPECT_EQ(storage_->get_snapshot(uid, leaf), got);
 }
 
 // ── Persistence ───────────────────────────────────────────────────────────────

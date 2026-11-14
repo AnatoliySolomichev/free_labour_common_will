@@ -198,8 +198,9 @@ struct MergePayload {
     Hash         partner_last_hash;
     Timestamp    merge_timestamp;
     // Snapshot commitments (blockchain.md §6.5.1). All part of the signed block.
+    // CBOR key 4 — the unique-count commitment — is retired (2026-11-14,
+    // blockchain.md §11.12): old blocks still carry it, it is read and dropped.
     Hash         merkle_root;      // hierarchical Merkle root over the participant set
-    Hash         hll_hash;         // BLAKE2b of the HLL register array (unique-count commitment)
     uint32_t     validated_depth;  // self-declared full-validation depth (blockchain.md §6.5.5)
 };
 
