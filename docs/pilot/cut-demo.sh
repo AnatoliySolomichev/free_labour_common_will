@@ -17,9 +17,14 @@
 #   4. повторный bc cut join в том же круге сводку не пишет; вторая сводка,
 #      написанная вручную, лист не меняет;
 #   5. второй агрегатор-сосед после синхронизации показывает тот же корень;
-#   6. в следующем круге сводки пятерых подтверждают прошлый круг (seen_cut);
+#   6. в следующем круге сводки пятерых подтверждают прошлый круг (seen_cut) —
+#      после выборочной проверки его корня; подтверждает и Егор, которого в
+#      круге не было, а Фёдор с --samples 0 — нет;
 #   7. вор с украденным ключом ветки пишет сводку после того, как предок назвал
-#      линию хозяина: в круг она не входит.
+#      линию хозяина: в круг она не входит;
+#   8. выборочная проверка (bc cut audit) честного круга проходит и называет
+#      границу; по второму кругу таблица признания показывает подтверждения
+#      первого с тем же корнем (sync.md §13.7, sync.md §13.8).
 #
 # Самодостаточно: два агрегатора на своих портах, временная папка, уборка.
 #
@@ -93,7 +98,7 @@ start() {
     bcx "$1" keypath publish --via "$VIA" >/dev/null 2>&1
     bcx "$1" block stub --via "$VIA" >/dev/null 2>&1
 }
-for who in "${people[@]}" egor zhenya; do start "$who"; done
+for who in "${people[@]}" egor zhenya fedor; do start "$who"; done
 EGOR="$(chain_of egor)"
 ZHENYA="$(chain_of zhenya)"
 
@@ -162,6 +167,15 @@ check "корень у соседа тот же" "$(json_field root <<<"$R2")" "
 check "сосед сверился с первым: same" "${same:-0}" "1"
 run anna cut status --via "$VIA2" | grep -E 'peer' | show
 
+# ── 8. Выборочная проверка ───────────────────────────────────────────────────
+hr "8. выборочная проверка круга $E: 60 случайных мест, каждое — подписанная сводка с путём"
+OUT="$(run vera cut audit --via "$VIA" --samples 60 --history)"
+printf '%s\n' "$OUT" | grep -E '^sample|^with probability|^chains with' | show
+check "выборка честного круга проходит" "$(count "$OUT" 'sample: 60 of 60 place(s) checked')" "1"
+check "и называет границу" "$(count "$OUT" 'with probability 95 %, at most')" "1"
+STATUS="$(run vera cut status --via "$VIA")"
+check "bc cut status помнит выборку" "$(count "$STATUS" 'my sample of the round: 60 place(s), all checked')" "1"
+
 # ── 6. Подтверждение ─────────────────────────────────────────────────────────
 hr "6. в круге $((E + 1)) пятеро отмечаются снова — и подтверждают круг $E"
 confirmed=0
@@ -172,8 +186,22 @@ for who in "${people[@]}"; do
 done
 check "сводки пятерых подтверждают прошлый круг" "$confirmed" "5"
 OUT="$(run egor cut join --via "$VIA")"
-check "Егор, которого в круге не было, ничего не подтверждает" \
-      "$(count "$OUT" 'confirms no round')" "1"
+check "Егор, которого в круге не было, тоже подтверждает: выборка прошла" \
+      "$(count "$OUT" "confirms round $E: root ${ROOT:0:16}")" "1"
+OUT="$(run fedor cut join --via "$VIA" --samples 0)"
+check "Фёдор без выборки (--samples 0) ничего не подтверждает" \
+      "$(count "$OUT" 'confirms no round: the sample is off')" "1"
+
+hr "8. круг $((E + 1)) закрывается в $(( (E + 2) * P + G )) — признание круга $E"
+until_second $(( (E + 2) * P + G + 1 ))
+OUT="$(run anna cut audit --via "$VIA" --samples 60 --epoch $((E + 1)))"
+printf '%s\n' "$OUT" | grep -E '^sample|^what|^  (round|an earlier|no conf|something)' | show
+SAME="$(sed -n "s/^  round $E with the root I see: *\([0-9]*\).*/\1/p" <<<"$OUT")"
+NONE="$(sed -n 's/^  no confirmation: *\([0-9]*\).*/\1/p' <<<"$OUT")"
+check "выборка второго круга проходит" "$(count "$OUT" 'sample: 60 of 60 place(s) checked')" "1"
+check "подтверждений первого круга с тем же корнем — все, кроме Фёдора" "$((SAME + NONE))" "60"
+check "подтверждения есть" "$([[ "${SAME:-0}" -gt 0 ]] && echo да || echo нет)" "да"
+check "с другим корнем — ни одного" "$(sed -n "s/^  round $E with ANOTHER root: *\([0-9]*\).*/\1/p" <<<"$OUT")" "0"
 
 hr "итог"
 if [[ "$fail" == 0 ]]; then

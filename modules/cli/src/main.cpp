@@ -352,7 +352,7 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--re", "--hops", "--limit", "--from", "--speed",
     "--claim", "--video", "--mirror", "--name", "--better", "--text-file",
     "--stars", "--deal", "--browser", "--profile", "--extension-id", "--docker",
-    "--summary", "--at", "--epoch", "--period",
+    "--summary", "--at", "--epoch", "--period", "--samples", "--min-acceptors", "--min-holders",
 };
 
 // True when a standalone flag (no value) is present.
@@ -7192,6 +7192,86 @@ static CutVerdict check_chain_in_cut(Context& ctx, const std::string& via, const
     return v;
 }
 
+// ── The sample of a round (sync.md §13.7) ─────────────────────────────────────
+
+struct SampleOutcome {
+    uint64_t                              k = 0, passed = 0;
+    std::vector<chainsync::SampleResult>  results;
+    bool all_passed() const { return passed == k; }
+};
+
+// k places at random below the round's count — the numbers are ours, the
+// aggregator does not know them ahead — each fetched and checked.
+static SampleOutcome sample_round(Context& ctx, const std::string& via, const CutRound& r,
+                                  uint64_t k) {
+    SampleOutcome out;
+    out.k = r.root.count == 0 ? 0 : k;
+    std::map<Hash, bool, bool (*)(const Hash&, const Hash&)> signed_cache(
+        [](const Hash& a, const Hash& b) { return a.bytes < b.bytes; });
+    const auto signed_ok = [&](const Block& b) {
+        const Hash h = Crypto::hash_block(b);
+        if (const auto it = signed_cache.find(h); it != signed_cache.end()) return it->second;
+        const bool ok = b.address.user_id == ctx.user_id
+            ? [&] {
+                  try {
+                      return block_signed_by(b, ctx.validator.key_at(ctx.user_id, b.address.node_index,
+                                                                     b.address.block_index));
+                  } catch (const std::exception&) { return false; }
+              }()
+            : signed_by_branch(ctx, via, b);
+        signed_cache.emplace(h, ok);
+        return ok;
+    };
+    for (uint64_t i = 0; i < out.k; ++i) {
+        const uint64_t index = Crypto::random_below(r.root.count);
+        const auto [status, body] = cut_get(via, "/cut/" + std::to_string(r.period) + "/" +
+                                                     std::to_string(r.epoch) + "/at/" +
+                                                     std::to_string(index));
+        const std::vector<uint8_t> bytes = status == 200
+            ? std::vector<uint8_t>(body.begin(), body.end()) : std::vector<uint8_t>{};
+        out.results.push_back(chainsync::check_sample(index, bytes, {r.period, r.epoch}, r.root,
+                                                      signed_ok));
+        if (out.results.back().check == chainsync::SampleCheck::ok) ++out.passed;
+    }
+    return out;
+}
+
+// The last sample of a round on this device: data_dir/cuts/<P>/<E>.audit, lines
+// «samples K», «passed N», «other_root M» — what bc cut status shows.
+static fs::path cut_audit_file(const fs::path& data_dir, uint64_t P, uint64_t E) {
+    return data_dir / "cuts" / std::to_string(P) / (std::to_string(E) + ".audit");
+}
+
+static void save_cut_audit(const fs::path& data_dir, const CutRound& r, const SampleOutcome& o,
+                           uint64_t other_root) {
+    const auto file = cut_audit_file(data_dir, r.period, r.epoch);
+    fs::create_directories(file.parent_path());
+    std::ofstream f(file, std::ios::trunc);
+    f << "samples " << o.k << "\npassed " << o.passed << "\nother_root " << other_root << "\n";
+}
+
+struct SavedAudit { uint64_t samples = 0, passed = 0, other_root = 0; };
+
+static std::optional<SavedAudit> load_cut_audit(const fs::path& data_dir, uint64_t P, uint64_t E) {
+    std::ifstream f(cut_audit_file(data_dir, P, E));
+    if (!f) return std::nullopt;
+    SavedAudit a;
+    std::string word;
+    uint64_t    v = 0;
+    while (f >> word >> v) {
+        if (word == "samples") a.samples = v;
+        else if (word == "passed") a.passed = v;
+        else if (word == "other_root") a.other_root = v;
+    }
+    return a;
+}
+
+static std::string percent(double x) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(x < 0.01 ? 2 : 1) << 100.0 * x << " %";
+    return os.str();
+}
+
 static void print_cut_round(const CutRound& r) {
     std::cout << "round " << r.epoch << " (period " << r.period << " s): "
               << cut_window_text(r.period, r.epoch) << "\n";
@@ -7232,6 +7312,22 @@ static int cmd_cut_status(const fs::path& data_dir, int argc, char** argv) {
                       << "\n";
         else
             std::cout << "  me: " << v.why << "\n";
+        if (const auto a = load_cut_audit(data_dir, P, r.epoch)) {
+            if (a->samples == 0)
+                std::cout << "  my sample of the round: none — the round is empty\n";
+            else if (a->passed == a->samples)
+                std::cout << "  my sample of the round: " << a->samples << " place(s), all checked; "
+                          << "not backed at most " << percent(chainsync::unsupported_bound(a->samples))
+                          << " of the count (95 %)\n";
+            else
+                std::cout << "  my sample of the round: " << a->passed << " of " << a->samples
+                          << " place(s) checked — the root is NOT confirmed here\n";
+            if (a->other_root > 0)
+                std::cout << "  ⚠ " << a->other_root << " sampled summar(ies) confirm the round "
+                          << "before with ANOTHER root: the aggregators disagree\n";
+        } else {
+            std::cout << "  my sample of the round: none yet — bc cut audit\n";
+        }
     }
     Timestamp from = 0, to = 0;
     chainsync::cut_window({P, latest->open_epoch}, from, to);
@@ -7268,18 +7364,37 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
         upload_block(ctx, via, *have);                    // it is on the aggregator, once more
         return 0;
     }
+    // The confirmation (sync.md §13.6): the sample of the last closed round
+    // passed and, when I had a summary in its window, my path checked.
+    const auto  samples_s = flag_val(argc, argv, "--samples");
+    const uint64_t samples = samples_s.empty() ? 30 : std::stoull(samples_s);
     std::optional<SeenCut> seen;
     std::string unconfirmed;
     if (!latest->closed) {
         unconfirmed = "no round closed yet";
+    } else if (samples == 0) {
+        unconfirmed = "the sample is off (--samples 0)";
     } else {
         const CutRound& r = *latest->closed;
-        const CutVerdict v = check_chain_in_cut(ctx, via, r, ctx.user_id);
-        if (v.in && v.ok)
+        const SampleOutcome o = sample_round(ctx, via, r, samples);
+        const auto rec = chainsync::tally_recognition(o.results, {r.period, r.epoch}, std::nullopt);
+        save_cut_audit(data_dir, r, o, rec.other_root);
+        Timestamp wfrom = 0, wto = 0;
+        chainsync::cut_window({r.period, r.epoch}, wfrom, wto);
+        const bool had = own_summary_in(ctx, wfrom, wto).has_value();
+        const CutVerdict v = had ? check_chain_in_cut(ctx, via, r, ctx.user_id) : CutVerdict{};
+        if (chainsync::may_confirm(o.all_passed(), had, v.in && v.ok)) {
             seen = SeenCut{r.period, r.epoch, r.root};
-        else
-            unconfirmed = "round " + std::to_string(r.epoch) + ": " +
-                          (v.in ? v.why : v.ok ? std::string("I am not in it") : v.why);
+        } else if (!o.all_passed()) {
+            const auto bad = std::find_if(o.results.begin(), o.results.end(), [](const auto& x) {
+                return x.check != chainsync::SampleCheck::ok;
+            });
+            unconfirmed = "round " + std::to_string(r.epoch) + ": the sample did not pass — place " +
+                          std::to_string(bad->index) + ": " + chainsync::sample_check_text(bad->check);
+        } else {
+            unconfirmed = "round " + std::to_string(r.epoch) + ": my summary was in its window, " +
+                          "and " + (v.in ? v.why : std::string("I am not in it"));
+        }
     }
     const Block s = ctx.bc.write_summary(ctx.user_id, leaf, ctx.working_kp, now, seen);
     upload_block(ctx, via, s);
@@ -7314,6 +7429,97 @@ static std::optional<CutRound> cut_round_asked(const std::string& via, int argc,
         }
     }
     return fetch_cut_round(via, P, E, why);
+}
+
+// bc cut audit --via URL [--samples N] [--epoch E] [--period P] [--history]
+//              [--min-acceptors N] [--min-holders N]
+// The sample of a round (sync.md §13.7) and what its summaries confirm
+// (sync.md §13.8); with --history, how many of the sampled chains have one.
+static int cmd_cut_audit(const fs::path& data_dir, int argc, char** argv) {
+    const auto via = flag_val(argc, argv, "--via");
+    if (via.empty()) {
+        std::cerr << "Usage: bc cut audit --via URL [--samples N] [--epoch E] [--history]\n";
+        return 1;
+    }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    std::string why;
+    const auto r = cut_round_asked(via, argc, argv, &why);
+    if (!r) { std::cerr << "cut audit: " << why << "\n"; return 1; }
+    print_cut_round(*r);
+    const auto     samples_s = flag_val(argc, argv, "--samples");
+    const uint64_t k = samples_s.empty() ? 300 : std::stoull(samples_s);
+    const SampleOutcome o = sample_round(ctx, via, *r, k);
+    if (o.k == 0) {
+        save_cut_audit(data_dir, *r, o, 0);
+        std::cout << "the round is empty: nothing to sample\n";
+        return 0;
+    }
+    std::cout << "sample: " << o.passed << " of " << o.k << " place(s) checked\n";
+    if (o.all_passed()) {
+        std::cout << "with probability 95 %, at most " << percent(chainsync::unsupported_bound(o.k))
+                  << " of the count " << r->root.count
+                  << " is not backed by signed summaries\n";
+    } else {
+        int shown = 0;
+        for (const auto& x : o.results)
+            if (x.check != chainsync::SampleCheck::ok && shown++ < 5)
+                std::cout << "  place " << x.index << ": " << chainsync::sample_check_text(x.check) << "\n";
+        std::cout << "the root is NOT confirmed by this aggregator's answers\n";
+    }
+
+    // Recognition: what the sampled summaries confirm.
+    std::optional<KeyedRec> prev_root;
+    if (r->epoch > 0) {
+        std::string w;
+        if (const auto prev = fetch_cut_round(via, r->period, r->epoch - 1, &w)) prev_root = prev->root;
+    }
+    const auto rec = chainsync::tally_recognition(o.results, {r->period, r->epoch}, prev_root);
+    save_cut_audit(data_dir, *r, o, rec.other_root);
+    const std::string prev = std::to_string(r->epoch > 0 ? r->epoch - 1 : 0);
+    std::cout << "what the sampled summaries confirm (sync.md §13.8):\n";
+    std::cout << "  round " << prev << " with the root I see:  " << rec.same << "\n";
+    std::cout << "  round " << prev << " with ANOTHER root:    " << rec.other_root
+              << (rec.other_root ? "   ⚠ the aggregators disagree on that round's root" : "") << "\n";
+    std::cout << "  an earlier round:              " << rec.earlier << "\n";
+    std::cout << "  no confirmation:               " << rec.none << "\n";
+    if (rec.other)
+        std::cout << "  something else:                " << rec.other
+                  << (prev_root ? "" : " (the root of round " + prev + " is not known here)") << "\n";
+
+    // Chains with a history, by the checker's own measure (sync.md §13.7).
+    if (flag_present(argc, argv, "--history")) {
+        const auto a_s = flag_val(argc, argv, "--min-acceptors");
+        const auto h_s = flag_val(argc, argv, "--min-holders");
+        const double min_acceptors = a_s.empty() ? 1 : std::stod(a_s);
+        const std::size_t min_holders = h_s.empty() ? 1 : std::stoul(h_s);
+        std::map<UserId, bool> known;
+        uint64_t with = 0, counted = 0;
+        for (const auto& x : o.results) {
+            if (x.check != chainsync::SampleCheck::ok || !x.chain) continue;
+            auto it = known.find(*x.chain);
+            if (it == known.end()) {
+                bool has = false;
+                if (const auto fp = fetch_json(via, "/economy/footprint/" + to_hex(x.chain->bytes));
+                    fp && fp->is_object()) {
+                    const auto* holders = jarr(fp->object, "holders");
+                    has = jnum(fp->object, "acceptors") >= min_acceptors ||
+                          (holders && holders->array.size() >= min_holders);
+                }
+                it = known.emplace(*x.chain, has).first;
+            }
+            ++counted;
+            if (it->second) ++with;
+        }
+        if (counted > 0) {
+            const double p = static_cast<double>(with) / static_cast<double>(counted);
+            const double d = 1.96 * std::sqrt(p * (1 - p) / static_cast<double>(counted));
+            std::cout << "chains with a history in the sample: " << percent(p) << " ± " << percent(d)
+                      << " (" << with << " of " << counted << " place(s); work accepted by ≥ "
+                      << min_acceptors << " other(s) or paper held by ≥ " << min_holders
+                      << " — as the aggregator tells: its footprint, checkable by the chains)\n";
+        }
+    }
+    return o.all_passed() ? 0 : 1;
 }
 
 // bc cut path --via URL [--epoch E] [--period P]
@@ -12502,8 +12708,15 @@ The cut — one root over the summaries of every chain in a round (sync.md §13)
                                        peers' roots; am I in it and does my path
                                        check; have I checked in for the open round
   cut join --via URL [--leaf L]    Check in: a summary dated within the open
-                                       round, uploaded; it confirms the last round
-                                       when I was in it and my path checked
+    [--samples N]                      round, uploaded; it confirms the last round
+                                       when its sample of N places (30) passed and,
+                                       had I a summary in it, my path checked;
+                                       --samples 0 — no sample, no confirmation
+  cut audit --via URL              The sample of a round: N places (300) at random,
+    [--samples N] [--epoch E]          each a signed summary with its path; the bound
+    [--history]                        on the unbacked share; what the summaries
+    [--min-acceptors N]                confirm; --history: the share of sampled
+    [--min-holders N]                  chains with a history (by the footprint)
   cut path --via URL [--epoch E]   Fetch my path to the round's root, check it
                                        (path, window, signature), keep it in
                                        cuts/<P>/<E>.path; or check my absence
@@ -12767,6 +12980,7 @@ int main(int argc, char** argv) {
         else if (cmd == "cut"       && subcmd == "join")    return cmd_cut_join(data_dir, argc, argv);
         else if (cmd == "cut"       && subcmd == "path")    return cmd_cut_path(data_dir, argc, argv);
         else if (cmd == "cut"       && subcmd == "verify")  return cmd_cut_verify(data_dir, argc, argv);
+        else if (cmd == "cut"       && subcmd == "audit")   return cmd_cut_audit(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "write")   return cmd_summary_write(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "show")    return cmd_summary_show(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "prove")   return cmd_summary_prove(data_dir, argc, argv);

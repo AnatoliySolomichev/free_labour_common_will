@@ -370,6 +370,12 @@ public:
     // Бросает: CryptoError
     static KeyPair generate_keypair();
 
+    // Равномерное случайное число от 0 до n − 1 из надёжного источника, без
+    // смещения: выпавшие за наибольшим кратным n отбрасываются. Для выборки
+    // отсечки (sync.md §13.7): агрегатор не должен знать номера заранее.
+    // Бросает: InvalidArgumentError (n == 0)
+    static uint64_t random_below(uint64_t n);
+
     // BLAKE2b-256 хеш произвольных данных
     static Hash hash(std::span<const uint8_t> data) noexcept;
 
@@ -1098,6 +1104,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.14** — `Crypto::random_below` для выборочной проверки отсечки (решение участника 2026-11-14, `sync.md §13.7`).
 - **v0.13** — сводка человека (решение участника 2026-11-14, `blockchain.md §5.6`): `BlockType::SUMMARY`, `BranchState`, `SeenCut`, `SummaryRef`, `SummaryPayload` (раздел 5.10; `KeyedRec` переехал в `types.h`); `Summary`, `SummaryProof` и их кодек (раздел 8б); `IStorage::put_summary_manifest`, `IStorage::get_summary_manifest`, таблица `summaries`; `Blockchain::branch_states`, `Blockchain::write_summary`, `Blockchain::last_summary`, `Blockchain::prove_branch`.
 - **v0.12** — дерево по ключам (решение участника 2026-11-14, `blockchain.md §5.5`): `KeyedTree`, `KeyedRec`, `KeyedEntry`, `KeyedProof`, `KeyedAbsence` (раздел 8а); кодек узла, пути и отсутствия в `Serializer`.
 - **v0.11** — счётчик HLL снят (решение участника 2026-11-14, `blockchain.md §11.12`): `HllSketch` удалён; `MergeSnapshot` — один `merkle_root`, без `hll`, `sketch_hash()`, `estimate()`; `MergePayload` без `hll_hash`; `write_half` и `check_partner_half` работают с одним корнем.

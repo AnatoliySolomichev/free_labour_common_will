@@ -1,6 +1,7 @@
 #include "blockchain/crypto.h"
 #include "blockchain/errors.h"
 #include <gtest/gtest.h>
+#include <array>
 
 using namespace blockchain;
 
@@ -86,4 +87,31 @@ TEST(CryptoSeal, ATamperedSealDoesNotOpen) {
     sealed.back() ^= 0x01;
     EXPECT_THROW(Crypto::open_sealed(sealed, "pass"), CryptoError);
     EXPECT_THROW(Crypto::open_sealed({1, 2, 3}, "pass"), CryptoError);
+}
+
+// ── random_below (sync.md §13.7: the sampling of the cut) ─────────────────────
+
+TEST(Crypto, RandomBelowStaysBelow) {
+    EXPECT_THROW(Crypto::random_below(0), InvalidArgumentError);
+    for (int i = 0; i < 100; ++i) EXPECT_EQ(Crypto::random_below(1), 0u);
+    for (uint64_t n : {2ull, 3ull, 7ull, 1000ull, 0x8000'0000'0000'0001ull, 0xFFFF'FFFF'FFFF'FFFFull})
+        for (int i = 0; i < 200; ++i) EXPECT_LT(Crypto::random_below(n), n) << n;
+}
+
+TEST(Crypto, RandomBelowIsRoughlyUniform) {
+    constexpr uint64_t kBins = 10;
+    constexpr int      kDraws = 20'000;
+    std::array<int, kBins> seen{};
+    for (int i = 0; i < kDraws; ++i) ++seen[Crypto::random_below(kBins)];
+    // Each bin expects 2000; 5 standard deviations is about ±212.
+    for (int c : seen) {
+        EXPECT_GT(c, 1700);
+        EXPECT_LT(c, 2300);
+    }
+    // Large n: both halves are hit.
+    const uint64_t big = 0xC000'0000'0000'0000ull;
+    int high = 0;
+    for (int i = 0; i < 2000; ++i) high += Crypto::random_below(big) >= big / 2 ? 1 : 0;
+    EXPECT_GT(high, 800);
+    EXPECT_LT(high, 1200);
 }

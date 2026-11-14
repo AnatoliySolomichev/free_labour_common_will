@@ -10,6 +10,7 @@
 #include <blockchain/errors.h>
 #include <blockchain/keyed_tree.h>
 #include <blockchain/serializer.h>
+#include <blockchain/validator.h>
 
 #include <gtest/gtest.h>
 
@@ -226,4 +227,227 @@ TEST(CutWire, SkipStepsOverOneWholeItem) {
     deep.push_back(0x00);
     wire::CborReader d{deep.data(), deep.size()};
     EXPECT_THROW(d.skip(), SerializationError);
+}
+
+// ── The sample of a round (sync.md §13.7) ─────────────────────────────────────
+
+namespace {
+
+// A round of signed summaries: each chain's root key signs its summary.
+struct SignedRound {
+    std::vector<KeyPair> keys;
+    std::vector<Block>   blocks;
+    KeyedTree            tree{{}, 256};
+
+    explicit SignedRound(int n, uint64_t confirm_epoch = 0, const KeyedRec* confirm_root = nullptr) {
+        std::vector<KeyedEntry> entries;
+        for (int i = 0; i < n; ++i) {
+            keys.push_back(Crypto::generate_keypair());
+            Block b{};
+            b.address           = {keys.back().pub, 0, 1};
+            b.prev_hash.bytes.fill(static_cast<uint8_t>(i));
+            b.timestamp_claimed = kFrom + i;
+            b.type              = BlockType::SUMMARY;
+            SummaryPayload p{};
+            p.state = KeyedRec{Crypto::hash(b.prev_hash.bytes.data(), 32), 1};
+            if (confirm_root) p.seen_cut = SeenCut{kP, confirm_epoch, *confirm_root};
+            b.payload = Serializer::encode(p);
+            b.signature = Signature::null();
+            const auto bytes = Serializer::encode(b);
+            b.signature = Crypto::sign(bytes.data(), bytes.size(), keys.back().sec);
+            blocks.push_back(b);
+            entries.push_back(cut_entry(b.address.user_id, b));
+        }
+        tree = KeyedTree(std::move(entries), 256);
+    }
+    const Block& block_of(const Hash& h) const {
+        for (const Block& b : blocks)
+            if (Crypto::hash_block(b) == h) return b;
+        throw std::runtime_error("no such summary");
+    }
+    // What an honest aggregator answers for a place.
+    std::vector<uint8_t> answer(uint64_t index) const {
+        auto [entry, proof] = tree.at(index);
+        return encode_at_answer(CutPath{block_of(entry.value), std::move(proof)});
+    }
+    std::function<bool(const Block&)> signed_ok() const {
+        return [this](const Block& b) {
+            for (const KeyPair& k : keys)
+                if (k.pub == b.address.user_id) return block_signed_by(b, k.pub);
+            return false;
+        };
+    }
+};
+
+} // namespace
+
+TEST(CutSample, HonestAnswersCheck) {
+    const SignedRound r(12);
+    for (uint64_t i = 0; i < 12; ++i) {
+        const SampleResult s = check_sample(i, r.answer(i), {kP, kE}, r.tree.root(), r.signed_ok());
+        EXPECT_EQ(s.check, SampleCheck::ok) << i << ": " << sample_check_text(s.check);
+        ASSERT_TRUE(s.chain.has_value());
+        EXPECT_FALSE(s.seen_cut.has_value());
+    }
+}
+
+TEST(CutSample, EachReasonToFail) {
+    const SignedRound r(8);
+    const KeyedRec root = r.tree.root();
+    const auto ok = r.signed_ok();
+    EXPECT_EQ(check_sample(3, {}, {kP, kE}, root, ok).check, SampleCheck::no_answer);
+    EXPECT_EQ(check_sample(3, {0x01, 0x02}, {kP, kE}, root, ok).check, SampleCheck::malformed);
+    // The answer for another place.
+    EXPECT_EQ(check_sample(3, r.answer(4), {kP, kE}, root, ok).check, SampleCheck::wrong_index);
+    // A path swapped.
+    auto [entry, proof] = r.tree.at(3);
+    CutPath bad{r.block_of(entry.value), proof};
+    bad.proof.siblings[0].hash.bytes[0] ^= 1;
+    EXPECT_EQ(check_sample(3, encode_at_answer(bad), {kP, kE}, root, ok).check, SampleCheck::path_mismatch);
+    // A block of another kind; a summary of another round.
+    CutPath data{r.block_of(entry.value), proof};
+    data.summary.type = BlockType::DATA;
+    EXPECT_EQ(check_sample(3, encode_at_answer(data), {kP, kE}, root, ok).check, SampleCheck::malformed);
+    EXPECT_EQ(check_sample(3, r.answer(3), {kP, kE + 1}, root, ok).check, SampleCheck::malformed);
+    // Signed by someone else: a block's hash covers its signature, so the
+    // leaf is that block — a tree built over it — and only the signature fails.
+    SignedRound forged(8);
+    const KeyPair stranger = Crypto::generate_keypair();
+    Block& b = forged.blocks[5];
+    b.signature = Signature::null();
+    const auto bytes = Serializer::encode(b);
+    b.signature = Crypto::sign(bytes.data(), bytes.size(), stranger.sec);
+    std::vector<KeyedEntry> entries;
+    for (const Block& x : forged.blocks) entries.push_back(cut_entry(x.address.user_id, x));
+    forged.tree = KeyedTree(std::move(entries), 256);
+    const Hash fk = cut_key(b.address.user_id);
+    const auto fproof = *forged.tree.prove({fk.bytes.begin(), fk.bytes.end()});
+    const uint64_t fat = *KeyedTree::index_of(cut_entry(b.address.user_id, b), fproof, 256);
+    EXPECT_EQ(check_sample(fat, forged.answer(fat), {kP, kE}, forged.tree.root(), forged.signed_ok()).check,
+              SampleCheck::bad_signature);
+    EXPECT_EQ(check_sample(3, r.answer(3), {kP, kE}, root, nullptr).check, SampleCheck::bad_signature);
+    for (SampleCheck c : {SampleCheck::ok, SampleCheck::no_answer, SampleCheck::malformed,
+                          SampleCheck::path_mismatch, SampleCheck::wrong_index, SampleCheck::bad_signature})
+        EXPECT_STRNE(sample_check_text(c), "unknown");
+}
+
+// A root one of whose subtrees claims more leaves than it holds: for the
+// places it claims there is nothing to answer — whatever real leaf, with
+// whatever path, the check refuses each of them.
+TEST(CutSample, AnInflatedRootHasNoAnswersForWhatItClaims) {
+    const SignedRound r(40);
+    const std::vector<bool> p = {true, false};           // the subtree under 10
+    const KeyedRec x = r.tree.node(p);
+    ASSERT_GE(x.count, 2u);
+    const uint64_t extra = 6;
+    std::vector<KeyedRec> fake(p.size() + 1);
+    fake[p.size()] = KeyedRec{x.hash, x.count + extra};
+    for (std::size_t d = p.size(); d-- > 0;) {
+        std::vector<bool> sib(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(d));
+        sib.push_back(!p[d]);
+        fake[d] = p[d] ? KeyedTree::combine(r.tree.node(sib), fake[d + 1])
+                       : KeyedTree::combine(fake[d + 1], r.tree.node(sib));
+    }
+    const KeyedRec forged = fake[0];
+    ASSERT_EQ(forged.count, 40u + extra);
+    const uint64_t first = r.tree.node({false}).count;    // the places before the subtree
+    for (uint64_t index = first; index < first + x.count + extra; ++index) {
+        for (uint64_t i = 0; i < 40; ++i) {
+            auto [entry, proof] = r.tree.at(i);
+            const Block& b = r.block_of(entry.value);
+            // Its honest path, and the path with the forged node put in.
+            std::vector<CutPath> tries{CutPath{b, proof}};
+            const Hash k = cut_key(b.address.user_id);
+            const bool b0 = (k.bytes[0] & 0x80) != 0, b1 = (k.bytes[0] & 0x40) != 0;
+            if (!(b0 == p[0] && b1 == p[1])) {
+                std::size_t q = 0;
+                if (b0 == p[0]) q = 1;
+                CutPath f{b, proof};
+                f.proof.siblings[proof.siblings.size() - 1 - q] = fake[q + 1];
+                tries.push_back(f);
+            }
+            for (const CutPath& t : tries)
+                EXPECT_NE(check_sample(index, encode_at_answer(t), {kP, kE}, forged, r.signed_ok()).check,
+                          SampleCheck::ok) << "place " << index;
+        }
+    }
+}
+
+// A leaf whose value is not the hash of any summary: whatever block comes for
+// its place, the path does not lead.
+TEST(CutSample, ADummyLeafDoesNotPass) {
+    SignedRound r(6);
+    std::vector<KeyedEntry> entries;
+    for (const Block& b : r.blocks) entries.push_back(cut_entry(b.address.user_id, b));
+    const KeyPair dummy = Crypto::generate_keypair();
+    const Hash k = cut_key(dummy.pub);
+    entries.push_back(KeyedEntry{{k.bytes.begin(), k.bytes.end()}, Crypto::hash(k.bytes.data(), 32)});
+    const KeyedTree tree(std::move(entries), 256);
+    const auto proof = *tree.prove({k.bytes.begin(), k.bytes.end()});
+    const KeyedEntry dummy_leaf{{k.bytes.begin(), k.bytes.end()}, Crypto::hash(k.bytes.data(), 32)};
+    const uint64_t at = *KeyedTree::index_of(dummy_leaf, proof, 256);
+    ASSERT_EQ(tree.at(at).first, dummy_leaf);
+    Block forged{};
+    forged.address = {dummy.pub, 0, 1};
+    forged.timestamp_claimed = kFrom;
+    forged.type = BlockType::SUMMARY;
+    forged.payload = Serializer::encode(SummaryPayload{});
+    const auto bytes = Serializer::encode(forged);
+    forged.signature = Crypto::sign(bytes.data(), bytes.size(), dummy.sec);
+    const std::function<bool(const Block&)> ok = [&](const Block& b) {
+        return block_signed_by(b, dummy.pub);
+    };
+    EXPECT_EQ(check_sample(at, encode_at_answer(CutPath{forged, proof}), {kP, kE}, tree.root(), ok).check,
+              SampleCheck::path_mismatch);
+}
+
+TEST(CutSample, TheBoundFollowsTheTable) {
+    EXPECT_NEAR(unsupported_bound(30), 0.095, 0.001);
+    EXPECT_NEAR(unsupported_bound(100), 0.0295, 0.001);
+    EXPECT_NEAR(unsupported_bound(300), 0.00994, 0.0005);
+    EXPECT_NEAR(unsupported_bound(1000), 0.002991, 0.0001);
+    EXPECT_NEAR(unsupported_bound(3000), 0.000998, 0.00005);
+    EXPECT_EQ(unsupported_bound(0), 1.0);
+    EXPECT_EQ(unsupported_bound(10, 1.0), 1.0);
+    EXPECT_GT(unsupported_bound(10, 0.99), unsupported_bound(10, 0.95));
+}
+
+// ── Recognition and the confirmation (sync.md §13.6, sync.md §13.8) ─────────────
+
+TEST(CutSample, RecognitionSortsWhatTheSummariesConfirm) {
+    const KeyedRec seen{Crypto::hash(nullptr, 0), 5};
+    KeyedRec other = seen;
+    other.count = 6;
+    auto with = [](std::optional<SeenCut> c, SampleCheck check = SampleCheck::ok) {
+        SampleResult s;
+        s.check = check;
+        s.seen_cut = c;
+        return s;
+    };
+    const std::vector<SampleResult> samples{
+        with(SeenCut{kP, kE - 1, seen}), with(SeenCut{kP, kE - 1, seen}),
+        with(SeenCut{kP, kE - 1, other}),
+        with(SeenCut{kP, kE - 5, seen}),
+        with(std::nullopt), with(std::nullopt), with(std::nullopt),
+        with(SeenCut{kP + 1, kE - 1, seen}), with(SeenCut{kP, kE, seen}),
+        with(SeenCut{kP, kE - 1, seen}, SampleCheck::bad_signature),   // a failed place does not count
+    };
+    const Recognition t = tally_recognition(samples, {kP, kE}, seen);
+    EXPECT_EQ(t.same, 2u);
+    EXPECT_EQ(t.other_root, 1u);
+    EXPECT_EQ(t.earlier, 1u);
+    EXPECT_EQ(t.none, 3u);
+    EXPECT_EQ(t.other, 2u);
+    // The root of the round before not known: its confirmations are «other».
+    const Recognition u = tally_recognition(samples, {kP, kE}, std::nullopt);
+    EXPECT_EQ(u.same + u.other_root, 0u);
+    EXPECT_EQ(u.other, 5u);
+}
+
+TEST(CutSample, AConfirmationWantsThePassedSampleAndMyPath) {
+    EXPECT_TRUE(may_confirm(true, false, false));    // not in the round: the sample is enough
+    EXPECT_TRUE(may_confirm(true, true, true));
+    EXPECT_FALSE(may_confirm(true, true, false));    // my summary was there, my path does not check
+    EXPECT_FALSE(may_confirm(false, false, false));
+    EXPECT_FALSE(may_confirm(false, true, true));
 }

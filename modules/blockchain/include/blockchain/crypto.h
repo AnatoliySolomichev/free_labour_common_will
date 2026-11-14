@@ -25,6 +25,12 @@ public:
     static bool verify(const uint8_t* data, size_t len,
                        const Signature& sig, const PublicKey& key) noexcept;
 
+    // A uniform random number in [0, n) from the system's secure source, with
+    // no bias: draws past the largest multiple of n are thrown away. For the
+    // sampling of the cut (sync.md §13.7): the aggregator must not know the
+    // numbers ahead. Throws: InvalidArgumentError (n == 0).
+    static uint64_t random_below(uint64_t n);
+
     // Hash of a node's canonical CBOR encoding (used as parent_hash in children).
     // Throws: SerializationError, CryptoError.
     static Hash hash_node(const Node& node);

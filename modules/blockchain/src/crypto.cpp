@@ -3,6 +3,7 @@
 #include "blockchain/serializer.h"
 #include <sodium.h>
 #include <algorithm>
+#include <cstdint>
 
 namespace {
 
@@ -122,6 +123,18 @@ bool Crypto::verify(const uint8_t* data, size_t len,
                     const Signature& sig, const PublicKey& key) noexcept {
     return crypto_sign_verify_detached(
                sig.bytes.data(), data, len, key.bytes.data()) == 0;
+}
+
+uint64_t Crypto::random_below(uint64_t n) {
+    if (n == 0) throw InvalidArgumentError("random_below: no number below 0");
+    // The largest multiple of n that fits: draws at or past it would favour
+    // the small remainders.
+    const uint64_t limit = UINT64_MAX - UINT64_MAX % n;
+    for (;;) {
+        uint64_t r = 0;
+        randombytes_buf(&r, sizeof r);
+        if (r < limit) return r % n;
+    }
 }
 
 Hash Crypto::hash_node(const Node& node) {
