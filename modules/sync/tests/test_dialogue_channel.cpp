@@ -148,11 +148,9 @@ TEST_F(DialogueChannelTest, FullMergeOverInMemoryRelay) {
 
     ASSERT_TRUE(da.done()) << da.error();
     ASSERT_TRUE(db.done()) << db.error();
-    EXPECT_EQ(alice_->committed_root(*da.merge_block()),
-              bob_->committed_root(*db.merge_block()));
-    // The dialogue fed both caches, exactly as with direct delivery (sync.md §5.2).
-    EXPECT_EQ(alice_->cache.leaf_count(), 2u);
-    EXPECT_EQ(bob_->cache.leaf_count(), 2u);
+    // His half takes hers: the merge went through the relay whole.
+    EXPECT_EQ(sync_tests::UserCtx::payload_of(*db.merge_block()).partner_last_hash,
+              Crypto::hash_block(*da.merge_block()));
 }
 
 // Duplicates every envelope and reverses each poll batch: the pump must
@@ -192,8 +190,9 @@ TEST_F(DialogueChannelTest, MergeSurvivesDuplicatedAndReorderedDelivery) {
 
     ASSERT_TRUE(da.done()) << da.error();
     ASSERT_TRUE(db.done()) << db.error();
-    EXPECT_EQ(alice_->committed_root(*da.merge_block()),
-              bob_->committed_root(*db.merge_block()));
+    // His half takes hers: the merge went through the relay whole.
+    EXPECT_EQ(sync_tests::UserCtx::payload_of(*db.merge_block()).partner_last_hash,
+              Crypto::hash_block(*da.merge_block()));
 }
 
 // ── End to end: two users merge through a live aggregator relay ───────────────
@@ -237,10 +236,9 @@ TEST_F(DialogueChannelTest, FullMergeOverLiveHttpRelay) {
 
     ASSERT_TRUE(da.done()) << da.error();
     ASSERT_TRUE(db.done()) << db.error();
-    EXPECT_EQ(alice_->committed_root(*da.merge_block()),
-              bob_->committed_root(*db.merge_block()));
-    EXPECT_EQ(alice_->cache.leaf_count(), 2u);
-    EXPECT_EQ(bob_->cache.leaf_count(), 2u);
+    // His half takes hers: the merge went through the relay whole.
+    EXPECT_EQ(sync_tests::UserCtx::payload_of(*db.merge_block()).partner_last_hash,
+              Crypto::hash_block(*da.merge_block()));
     // Partner data really crossed the wire.
     EXPECT_TRUE(bob_->storage->has_node(alice_->root_kp.pub, sync_tests::LEAF));
 }

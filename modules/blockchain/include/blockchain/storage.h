@@ -1,7 +1,6 @@
 #pragma once
 
 #include "types.h"
-#include "merge_snapshot.h"
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -103,17 +102,6 @@ public:
     // order they came. Throws: StorageError.
     virtual std::vector<Node> nodes_at(const UserId& user_id, NodeIndex index) const = 0;
 
-    // ── Merge snapshots (one per branch, blockchain.md §6.5) ────────────────────────────────
-
-    // Store/replace the accumulated snapshot of a branch (overwrite allowed).
-    // Throws: StorageError.
-    virtual void put_snapshot(
-        const UserId& user_id, NodeIndex leaf_index, const MergeSnapshot& snapshot) = 0;
-
-    // Current snapshot of a branch, or nullopt if none stored yet.
-    virtual std::optional<MergeSnapshot> get_snapshot(
-        const UserId& user_id, NodeIndex leaf_index) const = 0;
-
     // ── Summary manifests (blockchain.md §5.6) ──────────────────────────────────
 
     // The list of branch states a summary's root was built from, kept beside
@@ -182,11 +170,6 @@ public:
     bool               keep_node(const UserId& user_id, const Node& node,
                                  const std::function<bool(const Node&)>& gives_way = nullptr) override;
     std::vector<Node>  nodes_at(const UserId& user_id, NodeIndex index) const override;
-
-    void put_snapshot(
-        const UserId& user_id, NodeIndex leaf_index, const MergeSnapshot& snapshot) override;
-    std::optional<MergeSnapshot> get_snapshot(
-        const UserId& user_id, NodeIndex leaf_index) const override;
 
     void put_summary_manifest(const BlockAddress& summary_at,
                               const std::vector<BranchState>& manifest) override;

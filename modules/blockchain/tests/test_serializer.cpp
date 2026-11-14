@@ -2,6 +2,8 @@
 #include "blockchain/crypto.h"
 #include "blockchain/errors.h"
 #include <gtest/gtest.h>
+#include <fstream>
+#include <string>
 
 using namespace blockchain;
 
@@ -276,8 +278,6 @@ static MergePayload sample_merge_payload() {
     mp.partner_last_address = make_addr(7, 42);
     mp.partner_last_hash    = make_hash(0xCC);
     mp.merge_timestamp      = 1'700'000'999LL;
-    mp.merkle_root          = make_hash(0xA1);
-    mp.validated_depth      = 7;
     return mp;
 }
 
@@ -285,22 +285,40 @@ static void expect_same_merge_payload(const MergePayload& d, const MergePayload&
     EXPECT_EQ(d.partner_last_address, mp.partner_last_address);
     EXPECT_EQ(d.partner_last_hash,    mp.partner_last_hash);
     EXPECT_EQ(d.merge_timestamp,      mp.merge_timestamp);
-    EXPECT_EQ(d.merkle_root,          mp.merkle_root);
-    EXPECT_EQ(d.validated_depth,      mp.validated_depth);
 }
 
-// The payload as written before 2026-11-14: the same map with key 4 — a
-// 32-byte commitment — between keys 3 and 5 (blockchain.md §11.12).
-static std::vector<uint8_t> old_six_key_payload(const MergePayload& mp, uint8_t fill) {
-    const auto enc = Serializer::encode(mp);          // A5 ... 05 <depth>
-    std::vector<uint8_t> old;
-    old.push_back(0xA6);                              // map(6)
-    old.insert(old.end(), enc.begin() + 1, enc.end() - 2);
-    old.push_back(0x04);                              // key 4
-    old.push_back(0x58); old.push_back(0x20);         // bstr(32)
-    old.insert(old.end(), 32, fill);
-    old.insert(old.end(), enc.end() - 2, enc.end());  // key 5, depth 7
+// The payload as written before the snapshot was retired (blockchain.md §11.12):
+// key 3 (the participants' root), key 4 (the counter's hash — until the first
+// change of 2026-11-14) and key 5 (the declared depth) after keys 0–2.
+static std::vector<uint8_t> old_payload(const MergePayload& mp, bool with_key4) {
+    const auto enc = Serializer::encode(mp);          // A3 00 … 01 … 02 …
+    std::vector<uint8_t> old{static_cast<uint8_t>(with_key4 ? 0xA6 : 0xA5)};
+    old.insert(old.end(), enc.begin() + 1, enc.end());
+    old.insert(old.end(), {0x03, 0x58, 0x20});
+    old.insert(old.end(), 32, 0xA1);
+    if (with_key4) {
+        old.insert(old.end(), {0x04, 0x58, 0x20});
+        old.insert(old.end(), 32, 0xB2);
+    }
+    old.insert(old.end(), {0x05, 0x07});              // depth 7
     return old;
+}
+
+static std::vector<uint8_t> read_hex_file(const std::string& name) {
+    std::ifstream f(std::string(BC_TEST_DATA_DIR) + "/" + name);
+    std::string hex;
+    f >> hex;
+    std::vector<uint8_t> out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+static std::string hex_of(const Hash& h) {
+    static const char* d = "0123456789abcdef";
+    std::string out;
+    for (uint8_t b : h.bytes) { out += d[b >> 4]; out += d[b & 15]; }
+    return out;
 }
 
 TEST(Serializer, MergePayloadRoundTrip) {
@@ -311,117 +329,58 @@ TEST(Serializer, MergePayloadRoundTrip) {
     EXPECT_EQ(Serializer::encode(d), enc);
 }
 
-// New blocks: a map of five keys 0, 1, 2, 3, 5 — key 4 is retired, not reused.
-TEST(Serializer, MergePayloadIsFiveKeysWithoutKeyFour) {
+// New blocks: a map of three keys 0, 1, 2 — keys 3, 4, 5 are retired, not reused.
+TEST(Serializer, MergePayloadIsThreeKeys) {
     const auto enc = Serializer::encode(sample_merge_payload());
     ASSERT_FALSE(enc.empty());
-    EXPECT_EQ(enc[0], 0xA5);                          // map(5)
-    // The tail is key 5 and the depth; key 3's root sits right before it.
-    ASSERT_GE(enc.size(), 2u + 32u + 3u);
-    EXPECT_EQ(enc[enc.size() - 2], 0x05);
-    EXPECT_EQ(enc[enc.size() - 1], 0x07);
-    EXPECT_EQ(enc[enc.size() - 2 - 32 - 3], 0x03);    // 03 58 20 <root>
+    EXPECT_EQ(enc[0], 0xA3);                          // map(3)
 }
 
-// A MERGE block written before the counter was retired still reads: key 4 is
-// read and dropped, the rest is the same.
-TEST(Serializer, MergePayloadOldSixKeysReadsAndDropsKeyFour) {
+// A MERGE block written with a snapshot still reads: keys 3–5 are dropped.
+TEST(Serializer, MergePayloadsOfTheOldFormsRead) {
     const MergePayload mp = sample_merge_payload();
-    const auto old = old_six_key_payload(mp, 0xB2);
-    MergePayload d = Serializer::decode_merge_payload(old.data(), old.size());
-    expect_same_merge_payload(d, mp);
-    // Re-encoding gives the new form; the old block keeps its own bytes.
-    EXPECT_EQ(Serializer::encode(d), Serializer::encode(mp));
-}
-
-// An old block's payload is kept as signed bytes, so its hash does not change
-// when the reader no longer knows key 4.
-TEST(Serializer, OldMergeBlockKeepsItsBytesAndHash) {
-    Block b = make_data_block(5, 3);
-    b.type    = BlockType::MERGE;
-    b.payload = old_six_key_payload(sample_merge_payload(), 0x44);
-    const auto enc = Serializer::encode(b);
-    const Block d = Serializer::decode_block(enc.data(), enc.size());
-    EXPECT_EQ(d.payload, b.payload);
-    EXPECT_EQ(Serializer::encode(d), enc);
-    EXPECT_EQ(Crypto::hash_block(d), Crypto::hash_block(b));
-    EXPECT_NO_THROW(Serializer::decode_merge_payload(d.payload.data(), d.payload.size()));
+    for (bool with_key4 : {true, false}) {
+        const auto old = old_payload(mp, with_key4);
+        const MergePayload d = Serializer::decode_merge_payload(old.data(), old.size());
+        expect_same_merge_payload(d, mp);
+        EXPECT_EQ(Serializer::encode(d), Serializer::encode(mp));
+    }
 }
 
 TEST(Serializer, MergePayloadOtherShapesAreRejected) {
     const MergePayload mp = sample_merge_payload();
-    // Six keys, but the sixth is not key 4.
-    auto bad_key = old_six_key_payload(mp, 0x01);
-    const size_t key4_at = bad_key.size() - 2 - 35;
-    ASSERT_EQ(bad_key[key4_at], 0x04);
-    bad_key[key4_at] = 0x06;
-    EXPECT_THROW(Serializer::decode_merge_payload(bad_key.data(), bad_key.size()),
-                 SerializationError);
-    // Four keys.
-    auto enc = Serializer::encode(mp);
-    enc[0] = 0xA4;
-    EXPECT_THROW(Serializer::decode_merge_payload(enc.data(), enc.size()),
-                 SerializationError);
+    auto four = Serializer::encode(mp);
+    four[0] = 0xA4;                                   // a fourth key promised, none given
+    EXPECT_THROW(Serializer::decode_merge_payload(four.data(), four.size()), SerializationError);
+    auto wrong = old_payload(mp, false);
+    const size_t key3_at = Serializer::encode(mp).size();
+    ASSERT_EQ(wrong[key3_at], 0x03);
+    wrong[key3_at] = 0x06;                            // five keys, the fourth not key 3
+    EXPECT_THROW(Serializer::decode_merge_payload(wrong.data(), wrong.size()), SerializationError);
+    auto seven = old_payload(mp, true);
+    seven[0] = 0xA7;
+    EXPECT_THROW(Serializer::decode_merge_payload(seven.data(), seven.size()), SerializationError);
 }
 
-// ── MergeSnapshot round-trip ──────────────────────────────────────────────────
-
-TEST(Serializer, MergeSnapshotRoundTrip) {
-    ExternalRef a{make_addr(1, 0), make_hash(0x10)};
-    ExternalRef b{make_addr(2, 0), make_hash(0x20)};
-    MergeSnapshot s = MergeSnapshot::merge(MergeSnapshot::leaf(a),
-                                           MergeSnapshot::leaf(b));
-
-    auto enc = Serializer::encode(s);
-    MergeSnapshot d = Serializer::decode_snapshot(enc.data(), enc.size());
-
-    EXPECT_EQ(d.merkle_root, s.merkle_root);
-    EXPECT_EQ(d, s);
-}
-
-// The snapshot is the root alone: {0: merkle_root}.
-TEST(Serializer, MergeSnapshotIsOneKeyMap) {
-    MergeSnapshot s{};
-    s.merkle_root = make_hash(0x5E);
-    const auto enc = Serializer::encode(s);
-    std::vector<uint8_t> want = {0xA1, 0x00, 0x58, 0x20};
-    want.insert(want.end(), 32, 0x5E);
-    EXPECT_EQ(enc, want);
-}
-
-// The snapshot as kept before 2026-11-14 — in the snapshots table and in a
-// manual merge's half file: {0: root, 1: 2048 register bytes}. It reads; the
-// registers are dropped.
-static std::vector<uint8_t> old_two_key_snapshot(const Hash& root, size_t registers) {
-    std::vector<uint8_t> old = {0xA2, 0x00, 0x58, 0x20};
-    old.insert(old.end(), root.bytes.begin(), root.bytes.end());
-    old.push_back(0x01);
-    old.push_back(0x59);                              // bstr, 2-byte length
-    old.push_back(static_cast<uint8_t>(registers >> 8));
-    old.push_back(static_cast<uint8_t>(registers));
-    old.insert(old.end(), registers, 0x28);
-    return old;
-}
-
-TEST(Serializer, MergeSnapshotOldTwoKeysReads) {
-    const Hash root = make_hash(0x77);
-    const auto old = old_two_key_snapshot(root, 2048);
-    const MergeSnapshot d = Serializer::decode_snapshot(old.data(), old.size());
-    EXPECT_EQ(d.merkle_root, root);
-    MergeSnapshot want{};
-    want.merkle_root = root;
-    EXPECT_EQ(Serializer::encode(d), Serializer::encode(want));
-}
-
-TEST(Serializer, MergeSnapshotOtherShapesAreRejected) {
-    const Hash root = make_hash(0x77);
-    const auto short_regs = old_two_key_snapshot(root, 2047);
-    EXPECT_THROW(Serializer::decode_snapshot(short_regs.data(), short_regs.size()),
-                 SerializationError);
-    std::vector<uint8_t> three = {0xA3, 0x00, 0x58, 0x20};
-    three.insert(three.end(), 32, 0x01);
-    EXPECT_THROW(Serializer::decode_snapshot(three.data(), three.size()),
-                 SerializationError);
+// Halves written by the builds before: their bytes and hashes do not change,
+// whatever the reader no longer knows (tests/data, hashes by a separate tool).
+TEST(Serializer, SavedOldMergeBlocksKeepTheirBytesAndHashes) {
+    const struct { const char* file; const char* hash; uint8_t head; } saved[] = {
+        {"merge_half_six_keys.hex", "68a0cf2d6fa15b6541480180a5d02246dff75863efc240a189f0a6f9cfe079de", 0xA6},
+        {"merge_half_five_keys.hex", "c42d5c8478d49fec8aee7e18cdc410c588ab42bd6170ab9249470a17d3ca91c9", 0xA5},
+    };
+    for (const auto& s : saved) {
+        const auto bytes = read_hex_file(s.file);
+        ASSERT_FALSE(bytes.empty()) << s.file;
+        const Block b = Serializer::decode_block(bytes.data(), bytes.size());
+        EXPECT_EQ(b.type, BlockType::MERGE);
+        EXPECT_EQ(Serializer::encode(b), bytes) << s.file;
+        EXPECT_EQ(hex_of(Crypto::hash_block(b)), s.hash) << s.file;
+        ASSERT_FALSE(b.payload.empty());
+        EXPECT_EQ(b.payload[0], s.head);
+        const MergePayload mp = Serializer::decode_merge_payload(b.payload.data(), b.payload.size());
+        EXPECT_EQ(Serializer::encode(mp)[0], 0xA3);
+    }
 }
 
 // ── Error cases ───────────────────────────────────────────────────────────────

@@ -208,15 +208,15 @@ struct Block {
 
 // ── Payload structures ────────────────────────────────────────────────────────
 
+// A half of a merge (blockchain.md §6.4): whose block it takes and when. The
+// snapshot the halves carried — keys 3 (merkle_root), 4 (the unique-count
+// commitment) and 5 (validated_depth) — is retired (2026-11-14,
+// blockchain.md §11.12): the cut does what it was for. Old blocks carry those
+// keys; they are read and dropped, the blocks' hashes unchanged.
 struct MergePayload {
     BlockAddress partner_last_address;
     Hash         partner_last_hash;
     Timestamp    merge_timestamp;
-    // Snapshot commitments (blockchain.md §6.5.1). All part of the signed block.
-    // CBOR key 4 — the unique-count commitment — is retired (2026-11-14,
-    // blockchain.md §11.12): old blocks still carry it, it is read and dropped.
-    Hash         merkle_root;      // hierarchical Merkle root over the participant set
-    uint32_t     validated_depth;  // self-declared full-validation depth (blockchain.md §6.5.5)
 };
 
 // ── The person's summary (blockchain.md §5.6) ─────────────────────────────────

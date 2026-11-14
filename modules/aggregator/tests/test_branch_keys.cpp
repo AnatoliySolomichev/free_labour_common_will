@@ -1026,11 +1026,9 @@ MergedPair merged(Chain& a, Chain& b, AggregatorStorage& storage) {
     MergeSession sa(*a.storage, *a.validator), sb(*b.storage, *b.validator);
     const auto   ta = sa.prepare_tip(a.uid, kLeaf);
     const auto   tb = sb.prepare_tip(b.uid, kLeaf);
-    const auto   na = sa.snapshot_for(a.uid, kLeaf);
-    const auto   nb = sb.snapshot_for(b.uid, kLeaf);
-    const Block half = sa.write_half(ta, tb, nb, a.keys.at(kLeaf), ++a.now, 1);
+    const Block half = sa.write_half(ta, tb, a.keys.at(kLeaf), ++a.now);
     const Block answer =
-        sb.write_half(tb, MergeSession::tip_after(ta, half), na, b.keys.at(kLeaf), ++b.now, 1);
+        sb.write_half(tb, MergeSession::tip_after(ta, half), b.keys.at(kLeaf), ++b.now);
     for (const Block* blk : {&a0, &b0, &half, &answer}) storage.add_block(*blk);
     return {a0, b0, half, answer};
 }

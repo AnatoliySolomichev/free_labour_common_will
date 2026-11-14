@@ -226,51 +226,21 @@ TEST_F(StorageTest, ExternalBlockDuplicateThrows) {
     EXPECT_THROW(storage_->put_external_block(b), InvalidArgumentError);
 }
 
-// ── Merge snapshots ───────────────────────────────────────────────────────────
+// ── A store of an older build ─────────────────────────────────────────────────
 
-TEST_F(StorageTest, SnapshotAbsentReturnsNullopt) {
-    EXPECT_FALSE(storage_->get_snapshot(make_uid(0x01), 0x7FFF'FFFFu).has_value());
-}
-
-TEST_F(StorageTest, SnapshotRoundTripAndOverwrite) {
-    auto uid = make_uid(0x01);
-    const NodeIndex leaf = 0x7FFF'FFFFu;
-
-    ExternalRef ra{BlockAddress{uid, leaf, 0}, make_hash(0x10)};
-    MergeSnapshot s1 = MergeSnapshot::leaf(ra);
-    storage_->put_snapshot(uid, leaf, s1);
-
-    auto got = storage_->get_snapshot(uid, leaf);
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(*got, s1);
-    EXPECT_EQ(got->merkle_root, s1.merkle_root);
-
-    // Overwrite with a grown snapshot.
-    ExternalRef rb{BlockAddress{make_uid(0x02), leaf, 0}, make_hash(0x20)};
-    MergeSnapshot s2 = MergeSnapshot::merge(s1, MergeSnapshot::leaf(rb));
-    storage_->put_snapshot(uid, leaf, s2);
-
-    auto got2 = storage_->get_snapshot(uid, leaf);
-    ASSERT_TRUE(got2.has_value());
-    EXPECT_EQ(*got2, s2);
-    EXPECT_NE(*got2, s1);
-}
-
-// A snapshot kept before 2026-11-14 is a two-key map: the root and 2048
-// register bytes of the retired counter (blockchain.md §11.12). People have
-// such records in their snapshots table; they read as the root alone.
-TEST_F(StorageTest, SnapshotOfTheOldFormInTheTableReads) {
+// Stores written before 2026-11-14 hold a table "snapshots" (the merge snapshot,
+// retired: blockchain.md §11.12) — with a record of the oldest form, the root and
+// 2048 register bytes. It stays where it lies and does not hinder opening.
+TEST_F(StorageTest, AStoreWithTheOldSnapshotsTableOpensAndWorks) {
     const UserId uid = make_uid(0x01);
     const NodeIndex leaf = 0x7FFF'FFFFu;
-    const Hash root = make_hash(0x5C);
-
+    storage_->put_node(uid, make_node(0));
     std::vector<uint8_t> old = {0xA2, 0x00, 0x58, 0x20};
-    old.insert(old.end(), root.bytes.begin(), root.bytes.end());
+    old.insert(old.end(), 32, 0x5C);
     old.push_back(0x01);
     old.push_back(0x59); old.push_back(0x08); old.push_back(0x00);   // bstr(2048)
     old.insert(old.end(), 2048, 0x28);
 
-    // Put the old bytes into the table the way an old build did.
     storage_.reset();
     {
         MDB_env* env = nullptr;
@@ -293,14 +263,9 @@ TEST_F(StorageTest, SnapshotOfTheOldFormInTheTableReads) {
         mdb_env_close(env);
     }
     storage_ = std::make_unique<LmdbStorage>(db_path_);
-
-    const auto got = storage_->get_snapshot(uid, leaf);
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(got->merkle_root, root);
-
-    // Writing it back stores the new form; it reads the same.
-    storage_->put_snapshot(uid, leaf, *got);
-    EXPECT_EQ(storage_->get_snapshot(uid, leaf), got);
+    EXPECT_TRUE(storage_->has_node(uid, 0));
+    storage_->put_block(make_block(uid, leaf, 0));
+    EXPECT_TRUE(storage_->has_block(BlockAddress{uid, leaf, 0}));
 }
 
 // ── Persistence ───────────────────────────────────────────────────────────────

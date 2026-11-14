@@ -949,14 +949,11 @@ TEST_F(RevocationTest, MergeFromRevokedOwnBranchRefused) {
 
     ForeignChain f("mergepeer");
     f.bc->append_data_block(f.uid(), 7, {0x01}, f.kp7, 1'000LL);
-    MergeSession f_session(*f.storage, *f.validator);
     auto partner_tip  = f.tip(7);
-    auto partner_snap = f_session.snapshot_for(f.uid(), 7);
 
     MergeSession session(*storage_, *validator_);
     EXPECT_THROW(
-        session.write_half(session.prepare_tip(root_kp_.pub, 7), partner_tip, partner_snap,
-                           kp7_, 3'000LL, 1),
+        session.write_half(session.prepare_tip(root_kp_.pub, 7), partner_tip, kp7_, 3'000LL),
         RevocationError);
 }
 

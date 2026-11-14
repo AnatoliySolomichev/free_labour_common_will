@@ -5,8 +5,11 @@
 #include "blockchain/merkle.h"
 #include "blockchain/serializer.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <map>
+#include <string>
 
 using namespace blockchain;
 
@@ -194,4 +197,43 @@ TEST_F(FraudTest, VerifyByKindDispatch) {
     const std::vector<uint8_t> junk{0x00, 0x01, 0x02};
     EXPECT_EQ(FraudProof::verify("bad_sig", junk.data(), junk.size(), root),
               FraudVerdict::REFUTED_FABRICATED);    // malformed bytes
+}
+
+// ── An accusation assembled before the snapshot was retired ───────────────────
+//
+// FraudClaim records stay in chains; their check stays self-sufficient
+// (blockchain.md §6.5.6). The proof here was assembled by `bc fraud claim`
+// over an honest merge before 2026-11-14 (tests/data/README.md).
+
+static std::vector<uint8_t> saved_hex(const std::string& name) {
+    std::ifstream f(std::string(BC_TEST_DATA_DIR) + "/" + name);
+    std::string hex;
+    f >> hex;
+    std::vector<uint8_t> out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out.push_back(static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+TEST(FraudProof, AProofAssembledBeforeTheChangeStillChecks) {
+    const auto proof = saved_hex("fraud_proof_honest.hex");
+    const auto root_bytes = saved_hex("fraud_proof_honest.root");
+    ASSERT_FALSE(proof.empty());
+    ASSERT_EQ(root_bytes.size(), 32u);
+    Hash root{};
+    std::copy(root_bytes.begin(), root_bytes.end(), root.bytes.begin());
+    EXPECT_EQ(FraudProof::verify("bad_sig", proof.data(), proof.size(), root),
+              FraudVerdict::REFUTED_HONEST);
+    EXPECT_EQ(FraudProof::verify("hash_mismatch", proof.data(), proof.size(), root),
+              FraudVerdict::REFUTED_HONEST);
+    // Another root: the proof does not lead there — the accuser's fabrication.
+    Hash other = root;
+    other.bytes[0] ^= 1;
+    EXPECT_EQ(FraudProof::verify("bad_sig", proof.data(), proof.size(), other),
+              FraudVerdict::REFUTED_FABRICATED);
+    // Bytes changed: not a proof of anything.
+    auto broken = proof;
+    broken[broken.size() / 2] ^= 0x40;
+    EXPECT_NE(FraudProof::verify("bad_sig", broken.data(), broken.size(), root),
+              FraudVerdict::CONFIRMED);
 }

@@ -50,7 +50,6 @@ struct LmdbStorage::Impl {
     MDB_dbi  dbi_nodes       = 0;
     MDB_dbi  dbi_blocks      = 0;
     MDB_dbi  dbi_ext         = 0;
-    MDB_dbi  dbi_snapshots   = 0;
     MDB_dbi  dbi_revocations = 0;
     MDB_dbi  dbi_ext_beside  = 0;   // address(40)‖seq(8) → CBOR(Block): forks of other chains
     MDB_dbi  dbi_node_beside = 0;   // node key(36)‖seq(8) → CBOR(Node): other births at a place
@@ -88,11 +87,12 @@ LmdbStorage::LmdbStorage(std::filesystem::path db_path)
 
     MDB_txn* txn;
     lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "open: txn_begin");
+    // The table "snapshots" of old stores (the merge snapshot, retired
+    // 2026-11-14, blockchain.md §11.12) stays where it lies and is not opened.
     int rc = 0;
     if ((rc = mdb_dbi_open(txn, "nodes",     MDB_CREATE, &impl_->dbi_nodes))     != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "blocks",    MDB_CREATE, &impl_->dbi_blocks))    != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "external",  MDB_CREATE, &impl_->dbi_ext))       != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "snapshots", MDB_CREATE, &impl_->dbi_snapshots)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "revocations", MDB_CREATE, &impl_->dbi_revocations)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "external_beside", MDB_CREATE, &impl_->dbi_ext_beside)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "nodes_beside", MDB_CREATE, &impl_->dbi_node_beside)) != MDB_SUCCESS ||
@@ -657,44 +657,6 @@ void LmdbStorage::for_each_external_block(
 
     mdb_cursor_close(cur);
     mdb_txn_abort(txn);
-}
-
-// ── Merge snapshots ───────────────────────────────────────────────────────────
-
-void LmdbStorage::put_snapshot(
-    const UserId& user_id, NodeIndex leaf_index, const MergeSnapshot& snapshot)
-{
-    auto k = node_key(user_id, leaf_index);   // (user_id, leaf_index) — one per branch
-    auto v = Serializer::encode(snapshot);
-    MDB_val mk{k.size(), k.data()};
-    MDB_val mv{v.size(), v.data()};
-
-    MDB_txn* txn;
-    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "put_snapshot: begin");
-    // Overwrite allowed: a branch's snapshot grows with each merge.
-    int rc = mdb_put(txn, impl_->dbi_snapshots, &mk, &mv, 0);
-    if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "put_snapshot: mdb_put"); }
-    lcheck(mdb_txn_commit(txn), "put_snapshot: commit");
-}
-
-std::optional<MergeSnapshot> LmdbStorage::get_snapshot(
-    const UserId& user_id, NodeIndex leaf_index) const
-{
-    auto k = node_key(user_id, leaf_index);
-    MDB_val mk{k.size(), k.data()};
-    MDB_val mv{};
-
-    MDB_txn* txn;
-    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "get_snapshot: begin");
-    int rc = mdb_get(txn, impl_->dbi_snapshots, &mk, &mv);
-    if (rc == MDB_NOTFOUND) { mdb_txn_abort(txn); return std::nullopt; }
-    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "get_snapshot: mdb_get"); }
-    try {
-        MergeSnapshot s = Serializer::decode_snapshot(
-            static_cast<const uint8_t*>(mv.mv_data), mv.mv_size);
-        mdb_txn_abort(txn);
-        return s;
-    } catch (...) { mdb_txn_abort(txn); throw; }
 }
 
 // ── Summary manifests ─────────────────────────────────────────────────────────

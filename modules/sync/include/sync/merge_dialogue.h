@@ -1,9 +1,6 @@
 #pragma once
 
-#include "sync/participant_cache.h"
-
 #include <blockchain/merge_session.h>
-#include <blockchain/merge_snapshot.h>
 #include <blockchain/types.h>
 
 #include <cstddef>
@@ -14,14 +11,12 @@
 
 namespace chainsync {
 
-// Per-side parameters of one merge attempt. Each side uses its own clock and
-// declares its own validation depth (blockchain.md §6.5.5).
+// Per-side parameters of one merge attempt. Each side uses its own clock.
 struct MergeConfig {
     blockchain::UserId    user_id;
     blockchain::NodeIndex leaf_index;
     blockchain::KeyPair   working_keypair;
     blockchain::Timestamp merge_timestamp;
-    uint32_t              validated_depth;
 };
 
 // One bilateral merge as a transport-agnostic state machine (sync.md §6).
@@ -31,34 +26,29 @@ struct MergeConfig {
 // messages, replacing the manual hex relay in the CLI. Any carrier that can
 // deliver byte blobs between the two parties in order can run it; delivery,
 // activity timeouts and retries are the transport's concern (sync.md §10.2) — a
-// stalled dialogue is simply abandoned, which the merge DAG tolerates
-// (blockchain.md §11.4).
+// stalled dialogue is simply abandoned: an unanswered half fixes nothing.
 //
 // Wire flow (messages are deterministic-CBOR envelopes, see merge_dialogue.cpp):
 //
-//   initiator                                 responder
-//   start()      ── OFFER  {tip, snapshot} ──►  on_message
-//   on_message   ◄─ ACCEPT {tip, snapshot} ──
-//                ── HALF   {own half}      ──►  on_message
-//   on_message   ◄─ ANSWER {own half}      ──
+//   initiator                         responder
+//   start()      ── OFFER  {tip}  ──►  on_message
+//   on_message   ◄─ ACCEPT {tip}  ──
+//                ── HALF   {half} ──►  on_message
+//   on_message   ◄─ ANSWER {half} ──
 //
-// Both sides exchange pre-merge snapshots, so both commit the same union root
-// (MergeSnapshot::merge is commutative). The initiator writes its half first;
-// the responder answers only after reading it (MergeSession::check_partner_half):
-// it takes the tip we sent, at a time within kClockSlack of our clock, over the
-// same union. The answer is the responder's half, which takes the initiator's
-// half itself: each side's word stands in its own branch, and nothing travels
-// beside the blocks. No side merges with a tip from the future
-// (MergeSession::check_partner_time). Each side then imports the partner's
-// path/tip and feeds the participant cache (sync.md §5.2): both single-leaf
-// records when derivable from the exchanged tips, plus the composition
-// own_root × partner_root.
+// The initiator writes its half first; the responder answers only after
+// reading it (MergeSession::check_partner_half): it takes the tip we sent, at a
+// time within kClockSlack of our clock. The answer is the responder's half,
+// which takes the initiator's half itself: each side's word stands in its own
+// branch, and nothing travels beside the blocks. No side merges with a tip from
+// the future (MergeSession::check_partner_time). Each side then imports the
+// partner's path and tip. No snapshot travels since 2026-11-14
+// (blockchain.md §11.12): who is covered, the cut tells (sync.md §13).
 //
-// Failure semantics mirror FraudProof: start()/on_message never throw — any
-// malformed message, protocol violation or failed verification moves the
-// dialogue to FAILED (see error()) and it stops responding. Note that a
-// failure after write_half leaves the half and the grown snapshot in the
-// branch: an unanswered half is an ordinary block that fixes nothing
+// Failure semantics: start()/on_message never throw — any malformed message,
+// protocol violation or failed verification moves the dialogue to FAILED (see
+// error()) and it stops responding. A failure after write_half leaves the half
+// in the branch: an unanswered half is an ordinary block that fixes nothing
 // (blockchain.md §5.2).
 class MergeDialogue {
 public:
@@ -73,10 +63,8 @@ public:
         FAILED,
     };
 
-    // session and cache must outlive the dialogue.
-    MergeDialogue(blockchain::MergeSession& session,
-                  ParticipantCache&         cache,
-                  MergeConfig               config);
+    // session must outlive the dialogue.
+    MergeDialogue(blockchain::MergeSession& session, MergeConfig config);
 
     // Initiator entry point: returns the OFFER to deliver to the partner.
     // Only valid once, from IDLE. Empty result means the dialogue FAILED
@@ -105,23 +93,18 @@ private:
     Messages handle_half  (const std::vector<uint8_t>& payload);
     Messages handle_answer(const std::vector<uint8_t>& payload);
 
-    void prepare_own_side();          // own tip + pre-merge snapshot
     void accept_partner(const std::vector<uint8_t>& payload);
-    void finish();                    // partner data in, DONE, cache filled
-    void fill_cache() noexcept;       // best-effort, sync.md §5.2
+    void finish();                    // partner data in, DONE
     void fail(const std::string& why) noexcept;
 
     blockchain::MergeSession& session_;
-    ParticipantCache&         cache_;
     MergeConfig               config_;
 
     State       state_ = State::IDLE;
     std::string error_;
 
     blockchain::BranchTipInfo own_tip_;
-    blockchain::MergeSnapshot own_snapshot_;      // pre-merge (as sent to partner)
     blockchain::BranchTipInfo partner_tip_;
-    blockchain::MergeSnapshot partner_snapshot_;  // pre-merge (as received)
 
     std::optional<blockchain::Block> merge_block_;
 };

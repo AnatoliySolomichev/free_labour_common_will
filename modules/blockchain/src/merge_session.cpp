@@ -72,8 +72,7 @@ void MergeSession::check_partner_time(const BranchTipInfo& partner_tip, Timestam
 }
 
 void MergeSession::check_partner_half(const Block& half, const BranchTipInfo& own_tip,
-                                      const BranchTipInfo& partner_tip, Timestamp now,
-                                      const MergeSnapshot& merged) const {
+                                      const BranchTipInfo& partner_tip, Timestamp now) const {
     const BlockAddress& tip = partner_tip.tip_address;
     if (tip.block_index == EMPTY_BRANCH_INDEX)
         throw InvalidArgumentError(
@@ -92,8 +91,6 @@ void MergeSession::check_partner_half(const Block& half, const BranchTipInfo& ow
         mp.merge_timestamp > now + kClockSlack || mp.merge_timestamp < now - kClockSlack)
         throw TimestampError("partner half: merge time is not now by our clock "
                              "(blockchain.md §9.4)");
-    if (merged.merkle_root != mp.merkle_root)
-        throw ChainIntegrityError("partner half: commits another union of snapshots");
 }
 
 BranchTipInfo MergeSession::tip_after(const BranchTipInfo& tip, const Block& half) {
@@ -102,23 +99,6 @@ BranchTipInfo MergeSession::tip_after(const BranchTipInfo& tip, const Block& hal
     next.tip_hash      = Crypto::hash_block(half);
     next.tip_block     = half;
     return next;
-}
-
-// ── Snapshot accessor ─────────────────────────────────────────────────────────
-
-MergeSnapshot MergeSession::snapshot_for(const UserId& user_id,
-                                          NodeIndex leaf_index) const {
-    if (auto stored = storage_.get_snapshot(user_id, leaf_index))
-        return *stored;
-
-    // No merges yet → single-leaf snapshot over the current tip.
-    auto tip_opt = storage_.branch_tip_index(user_id, leaf_index);
-    if (!tip_opt.has_value())
-        throw InvalidArgumentError(
-            "snapshot_for: empty branch has no snapshot; append a block first (blockchain.md §6.4)");
-    Block tip = storage_.get_block({user_id, leaf_index, *tip_opt});
-    ExternalRef ref{{user_id, leaf_index, *tip_opt}, Crypto::hash_block(tip)};
-    return MergeSnapshot::leaf(ref);
 }
 
 // ── Step 2 ────────────────────────────────────────────────────────────────────
@@ -143,17 +123,15 @@ void MergeSession::check_own_branch(const UserId& user_id, NodeIndex leaf_index,
 Block MergeSession::write_half(
     const BranchTipInfo& own_tip,
     const BranchTipInfo& partner_tip,
-    const MergeSnapshot& partner_snapshot,
     const KeyPair&       own_working_keypair,
-    Timestamp            merge_timestamp,
-    uint32_t             validated_depth)
+    Timestamp            merge_timestamp)
 {
     const UserId&   user_id    = own_tip.tip_address.user_id;
     const NodeIndex leaf_index = own_tip.tip_address.node_index;
 
-    // A merge participant must have at least one block (blockchain.md §6.4): both the own branch
-    // and the partner branch need a block-0 to appear as snapshot leaves. An empty
-    // branch must append a stub block first (blockchain.md §5.4).
+    // A merge participant must have at least one block (blockchain.md §6.4): a
+    // half takes a block of the other side. An empty branch appends a stub
+    // block first (blockchain.md §5.4).
     auto tip_opt = storage_.branch_tip_index(user_id, leaf_index);
     if (!tip_opt.has_value())
         throw InvalidArgumentError(
@@ -169,17 +147,10 @@ Block MergeSession::write_half(
 
     check_own_branch(user_id, leaf_index, own_working_keypair);
 
-    // Union own snapshot with the partner's → the packet's new snapshot and the
-    // in-block commitments (blockchain.md §6.5.1).
-    MergeSnapshot own_snapshot = snapshot_for(user_id, leaf_index);
-    MergeSnapshot merged       = MergeSnapshot::merge(own_snapshot, partner_snapshot);
-
     MergePayload mp{};
     mp.partner_last_address = partner_tip.tip_address;
     mp.partner_last_hash    = partner_tip.tip_hash;
     mp.merge_timestamp      = merge_timestamp;
-    mp.merkle_root          = merged.merkle_root;
-    mp.validated_depth      = validated_depth;
     std::vector<uint8_t> payload = Serializer::encode(mp);
 
     Block half{};
@@ -194,7 +165,6 @@ Block MergeSession::write_half(
     half.signature = Crypto::sign(bytes.data(), bytes.size(), own_working_keypair.sec);
 
     storage_.put_block(half);
-    storage_.put_snapshot(user_id, leaf_index, merged);
     return half;
 }
 

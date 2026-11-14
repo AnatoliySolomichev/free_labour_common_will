@@ -15,7 +15,6 @@ add_library(blockchain
     src/keyed_tree.cpp
     src/summary.cpp
     src/chain_proof.cpp
-    src/merge_snapshot.cpp
     src/fraud.cpp
     src/storage.cpp
     src/validator.cpp
@@ -56,7 +55,6 @@ add_executable(blockchain_tests
     tests/test_keyed_tree.cpp
     tests/test_summary.cpp
     tests/test_chain_proof.cpp
-    tests/test_merge_snapshot.cpp
     tests/test_fraud.cpp
     tests/test_storage.cpp
     tests/test_forks.cpp
@@ -78,5 +76,8 @@ target_link_libraries(blockchain_tests PRIVATE
 )
 
 target_compile_options(blockchain_tests PRIVATE -Wall -Wextra)
+# Bytes written by earlier builds (tests/data/README.md).
+target_compile_definitions(blockchain_tests PRIVATE
+    BC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 
 add_test(NAME blockchain_tests COMMAND blockchain_tests)

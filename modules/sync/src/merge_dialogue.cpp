@@ -10,7 +10,6 @@ namespace chainsync {
 using blockchain::Block;
 using blockchain::BranchTipInfo;
 using blockchain::MergeSession;
-using blockchain::MergeSnapshot;
 using blockchain::SerializationError;
 using blockchain::Serializer;
 
@@ -20,7 +19,7 @@ using blockchain::Serializer;
 //
 //   [ uint version, uint type, bstr payload ]
 //
-//   OFFER / ACCEPT payload: [ bstr encode(BranchTipInfo), bstr encode(MergeSnapshot) ]
+//   OFFER / ACCEPT payload: encode(BranchTipInfo) — the own tip and its key path
 //   HALF payload:           encode(Block) — the initiator's half, so that the
 //                           responder reads what it answers: the tip taken and the time
 //   ANSWER payload:         encode(Block) — the responder's half, which takes the
@@ -35,10 +34,11 @@ using wire::CborReader;
 using wire::put_bstr;
 using wire::put_head;
 
-// 3 since 2026-11-14: the snapshot is the root alone (blockchain.md §11.12).
-// 2 carried the counter's registers in the snapshot; 1 — co-signatures,
-// before 2026-10-30. A message of another version fails the dialogue.
-constexpr uint64_t WIRE_VERSION = 3;
+// 4 since 2026-11-14: no snapshot, the tip alone (blockchain.md §11.12).
+// 3 carried the snapshot's root; 2 — the counter's registers too; 1 —
+// co-signatures, before 2026-10-30. A message of another version fails the
+// dialogue.
+constexpr uint64_t WIRE_VERSION = 4;
 
 enum class MsgType : uint8_t { OFFER = 1, ACCEPT = 2, HALF = 3, ANSWER = 4 };
 
@@ -68,45 +68,28 @@ Envelope decode_envelope(const uint8_t* data, size_t len) {
     return env;
 }
 
-std::vector<uint8_t> encode_tip_snapshot(MsgType type, const BranchTipInfo& tip,
-                                         const MergeSnapshot& snapshot) {
-    std::vector<uint8_t> payload;
-    put_head(payload, 4, 2);   // array(2)
-    put_bstr(payload, Serializer::encode(tip));
-    put_bstr(payload, Serializer::encode(snapshot));
-    return encode_envelope(type, std::move(payload));
+std::vector<uint8_t> encode_tip(MsgType type, const BranchTipInfo& tip) {
+    return encode_envelope(type, Serializer::encode(tip));
 }
 
-void decode_tip_snapshot(const std::vector<uint8_t>& payload,
-                         BranchTipInfo& tip, MergeSnapshot& snapshot) {
-    CborReader r{payload.data(), payload.size()};
-    if (r.head(4) != 2) throw SerializationError("merge message: bad tip payload");
-    const std::vector<uint8_t> tip_bytes  = r.bstr();
-    const std::vector<uint8_t> snap_bytes = r.bstr();
-    r.expect_end();
-    tip      = Serializer::decode_tip(tip_bytes.data(), tip_bytes.size());
-    snapshot = Serializer::decode_snapshot(snap_bytes.data(), snap_bytes.size());
+// An empty branch takes no part in a merge (blockchain.md §6.4): a half takes a
+// block of the other side. Said at once, before anything is sent.
+void refuse_empty(const BranchTipInfo& tip) {
+    if (tip.tip_address.block_index == blockchain::EMPTY_BRANCH_INDEX)
+        throw blockchain::InvalidArgumentError(
+            "cannot merge from an empty branch; append a block first (blockchain.md §6.4)");
 }
 
 } // namespace (anonymous)
 
 // ── Dialogue ──────────────────────────────────────────────────────────────────
 
-MergeDialogue::MergeDialogue(blockchain::MergeSession& session,
-                             ParticipantCache&         cache,
-                             MergeConfig               config)
-    : session_(session), cache_(cache), config_(std::move(config)) {}
+MergeDialogue::MergeDialogue(blockchain::MergeSession& session, MergeConfig config)
+    : session_(session), config_(std::move(config)) {}
 
 void MergeDialogue::fail(const std::string& why) noexcept {
     state_ = State::FAILED;
     error_ = why;
-}
-
-void MergeDialogue::prepare_own_side() {
-    own_tip_ = session_.prepare_tip(config_.user_id, config_.leaf_index);
-    // Captured BEFORE write_half, which replaces the stored snapshot with
-    // the union: both sides must merge the partner's pre-merge snapshot.
-    own_snapshot_ = session_.snapshot_for(config_.user_id, config_.leaf_index);
 }
 
 MergeDialogue::Messages MergeDialogue::start() noexcept {
@@ -115,9 +98,10 @@ MergeDialogue::Messages MergeDialogue::start() noexcept {
         return {};
     }
     try {
-        prepare_own_side();
+        own_tip_ = session_.prepare_tip(config_.user_id, config_.leaf_index);
+        refuse_empty(own_tip_);
         state_ = State::WAIT_ACCEPT;
-        return {encode_tip_snapshot(MsgType::OFFER, own_tip_, own_snapshot_)};
+        return {encode_tip(MsgType::OFFER, own_tip_)};
     } catch (const std::exception& e) {
         fail(std::string("start(): ") + e.what());
         return {};
@@ -153,39 +137,36 @@ MergeDialogue::Messages MergeDialogue::on_message(const uint8_t* data,
 }
 
 void MergeDialogue::accept_partner(const std::vector<uint8_t>& payload) {
-    decode_tip_snapshot(payload, partner_tip_, partner_snapshot_);
+    partner_tip_ = Serializer::decode_tip(payload.data(), payload.size());
     session_.verify_partner_tip(partner_tip_);
     session_.check_partner_time(partner_tip_, config_.merge_timestamp);   // no merging with the future
 }
 
 MergeDialogue::Messages MergeDialogue::handle_offer(const std::vector<uint8_t>& payload) {
     accept_partner(payload);
-    prepare_own_side();
+    own_tip_ = session_.prepare_tip(config_.user_id, config_.leaf_index);
+    refuse_empty(own_tip_);
     // Said now, not after the initiator has written its half.
     session_.check_own_branch(config_.user_id, config_.leaf_index, config_.working_keypair);
     state_ = State::WAIT_HALF;
-    return {encode_tip_snapshot(MsgType::ACCEPT, own_tip_, own_snapshot_)};
+    return {encode_tip(MsgType::ACCEPT, own_tip_)};
 }
 
 MergeDialogue::Messages MergeDialogue::handle_accept(const std::vector<uint8_t>& payload) {
     accept_partner(payload);
-    merge_block_ = session_.write_half(own_tip_, partner_tip_, partner_snapshot_,
-                                       config_.working_keypair,
-                                       config_.merge_timestamp,
-                                       config_.validated_depth);
+    merge_block_ = session_.write_half(own_tip_, partner_tip_, config_.working_keypair,
+                                       config_.merge_timestamp);
     state_ = State::WAIT_ANSWER;
     return {encode_envelope(MsgType::HALF, Serializer::encode(*merge_block_))};
 }
 
 MergeDialogue::Messages MergeDialogue::handle_half(const std::vector<uint8_t>& payload) {
     // Answer only what was read (blockchain.md §6.4): the partner's half takes our
-    // tip, at a time that is now by our clock, over the same union.
+    // tip, at a time that is now by our clock.
     const Block half = Serializer::decode_block(payload.data(), payload.size());
-    session_.check_partner_half(half, own_tip_, partner_tip_, config_.merge_timestamp,
-                                MergeSnapshot::merge(own_snapshot_, partner_snapshot_));
+    session_.check_partner_half(half, own_tip_, partner_tip_, config_.merge_timestamp);
     merge_block_ = session_.write_half(own_tip_, MergeSession::tip_after(partner_tip_, half),
-                                       partner_snapshot_, config_.working_keypair,
-                                       config_.merge_timestamp, config_.validated_depth);
+                                       config_.working_keypair, config_.merge_timestamp);
     finish();
     return {encode_envelope(MsgType::ANSWER, Serializer::encode(*merge_block_))};
 }
@@ -193,8 +174,7 @@ MergeDialogue::Messages MergeDialogue::handle_half(const std::vector<uint8_t>& p
 MergeDialogue::Messages MergeDialogue::handle_answer(const std::vector<uint8_t>& payload) {
     const Block answer = Serializer::decode_block(payload.data(), payload.size());
     session_.check_partner_half(answer, MergeSession::tip_after(own_tip_, *merge_block_),
-                                partner_tip_, config_.merge_timestamp,
-                                MergeSnapshot::merge(own_snapshot_, partner_snapshot_));
+                                partner_tip_, config_.merge_timestamp);
     finish();
     return {};
 }
@@ -202,16 +182,6 @@ MergeDialogue::Messages MergeDialogue::handle_answer(const std::vector<uint8_t>&
 void MergeDialogue::finish() {
     session_.import_partner_data(partner_tip_);
     state_ = State::DONE;
-    fill_cache();
-}
-
-void MergeDialogue::fill_cache() noexcept {
-    // Best-effort (sync.md §5.2): a cache hiccup must not invalidate a written merge —
-    // a missing entry only means build_proof returns nullopt later.
-    try {
-        record_merge(cache_, own_tip_, own_snapshot_, partner_tip_, partner_snapshot_);
-    } catch (...) {
-    }
 }
 
 } // namespace chainsync

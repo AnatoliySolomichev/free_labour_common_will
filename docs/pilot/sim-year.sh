@@ -326,7 +326,7 @@ merge_pair(){
     [[ -z "${CID[$a]}" || -z "${CID[$b]}" || "$a" == "$b" ]] && return
     ftbc "p$b" merge serve --via "$VIA" --once --timeout 25 >"$work/mserve.log" 2>&1 &
     local sv=$!; sleep 0.4
-    ftbc "p$a" merge run --peer "${CID[$b]}" --via "$VIA" --depth 1 --timeout 25 >"$work/mrun.log" 2>&1
+    ftbc "p$a" merge run --peer "${CID[$b]}" --via "$VIA" --timeout 25 >"$work/mrun.log" 2>&1
     wait "$sv" 2>/dev/null
     grep -q "Merge complete" "$work/mrun.log" && ((ok_merges++))
 }
@@ -402,8 +402,6 @@ for ((i=0;i<POP;i++)); do
     [[ -z "${CID[$i]}" ]] && continue
     ftbc p0 chain info "${CID[$i]}" --via "$VIA" > "$OUT/econ/$i.json" 2>/dev/null
 done
-# размер DAG — по кешу активного участника
-ftbc p0 cache list > "$OUT/cache0.txt" 2>/dev/null
 
 # показательный САМЫЙ ПОЛНЫЙ след: эмитировал (есть нить, слой 1) И погасил
 # (кольцо замкнулось) И его труд принимали — все три слоя содержательны.

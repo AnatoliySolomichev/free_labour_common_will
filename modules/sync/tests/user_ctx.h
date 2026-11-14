@@ -1,10 +1,9 @@
 #pragma once
 
-// Shared per-user test context: a real chain (LMDB), a participant cache and
-// a dialogue factory. Used by the merge-dialogue and dialogue-channel tests.
+// Shared per-user test context: a real chain (LMDB) and a dialogue factory.
+// Used by the merge-dialogue and dialogue-channel tests.
 
 #include "sync/merge_dialogue.h"
-#include "sync/participant_cache.h"
 
 #include <blockchain/blockchain.h>
 #include <blockchain/crypto.h>
@@ -25,7 +24,6 @@ struct UserCtx {
     std::unique_ptr<blockchain::Validator>    validator;
     std::unique_ptr<blockchain::Blockchain>   bc;
     std::unique_ptr<blockchain::MergeSession> ms;
-    chainsync::ParticipantCache               cache;
 
     blockchain::KeyPair                                 root_kp;
     blockchain::KeyPair                                 leaf_kp;
@@ -59,20 +57,13 @@ struct UserCtx {
 
     chainsync::MergeDialogue dialogue(blockchain::Timestamp ts) {
         return chainsync::MergeDialogue(
-            *ms, cache,
-            chainsync::MergeConfig{root_kp.pub, LEAF, leaf_kp, ts, 1u});
+            *ms, chainsync::MergeConfig{root_kp.pub, LEAF, leaf_kp, ts});
     }
 
-    // Committed root of the branch's latest MERGE block payload.
-    blockchain::Hash committed_root(const blockchain::Block& merge_block) const {
-        blockchain::MergePayload mp = blockchain::Serializer::decode_merge_payload(
-            merge_block.payload.data(), merge_block.payload.size());
-        return mp.merkle_root;
-    }
-
-    blockchain::ExternalRef leaf_ref_of(const blockchain::Block& block) const {
-        return blockchain::ExternalRef{block.address,
-                                       blockchain::Crypto::hash_block(block)};
+    // What a MERGE block's payload says.
+    static blockchain::MergePayload payload_of(const blockchain::Block& merge_block) {
+        return blockchain::Serializer::decode_merge_payload(merge_block.payload.data(),
+                                                            merge_block.payload.size());
     }
 };
 

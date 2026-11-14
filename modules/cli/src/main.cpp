@@ -18,8 +18,6 @@
 #include <records/social.h>
 #include <records/types.h>
 #include <sync/dialogue_channel.h>
-#include <sync/participant_cache.h>
-#include <sync/snapshot_exchange.h>
 #include <sync/cut.h>
 #include <sync/wire_cbor.h>
 
@@ -337,8 +335,8 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--value", "--chain",
     "--title", "--action", "--hours", "--start", "--input", "--output",
     "--work", "--like", "--quality", "--hours-raw", "--labor-units",
-    "--peer-tip", "--peer-snapshot", "--draft", "--co-sig", "--mode", "--user",
-    "--idx", "--depth", "--proof", "--merkle-root", "--target", "--leaf-hash",
+    "--peer-tip", "--draft", "--co-sig", "--mode", "--user",
+    "--idx", "--proof", "--merkle-root", "--target", "--leaf-hash",
     "--reason", "--peer", "--via", "--timeout",
     "--to", "--units", "--origin", "--pledge", "--executor", "--expires",
     "--acceptance", "--coef", "--k", "--with", "--to-node",
@@ -1368,16 +1366,14 @@ static int cmd_block_stub(const fs::path& data_dir, int argc, char** argv) {
 // Saved between 'merge create' and 'merge finalize' in data_dir/merge/<leaf>.half.
 // Format (all LE): half_block_index(4)
 //                  | tip_len(4)      | peer_tip_cbor(N)
-//                  | own_tip_len(4)  | own_tip_cbor(N)     ┐ pre-merge data for
-//                  | own_snap_len(4) | own_snap_cbor(N)    │ the participant
-//                  | peer_snap_len(4)| peer_snap_cbor(N)   ┘ cache (sync.md §5.2)
+//                  | own_tip_len(4)  | own_tip_cbor(N)
+// A file of a build before 2026-11-14 goes on with the two pre-merge snapshots
+// of the retired merge snapshot (blockchain.md §11.12): they are read past.
 
 struct MergeState {
     BlockIndex           half_block_index;
     std::vector<uint8_t> peer_tip_cbor;
     std::vector<uint8_t> own_tip_cbor;    // BranchTipInfo as of 'merge create'
-    std::vector<uint8_t> own_snap_cbor;   // own PRE-merge MergeSnapshot
-    std::vector<uint8_t> peer_snap_cbor;  // partner's PRE-merge MergeSnapshot
 };
 
 static fs::path merge_state_path(const fs::path& data_dir, NodeIndex leaf) {
@@ -1404,8 +1400,6 @@ static void save_merge_state(const fs::path& data_dir, NodeIndex leaf,
     le32(state.half_block_index, f);
     blob(state.peer_tip_cbor, f);
     blob(state.own_tip_cbor, f);
-    blob(state.own_snap_cbor, f);
-    blob(state.peer_snap_cbor, f);
 
     if (!f) throw std::runtime_error("write error for merge state: " + path.string());
 }
@@ -1433,9 +1427,8 @@ static MergeState load_merge_state(const fs::path& data_dir, NodeIndex leaf) {
     };
     read_blob(f, state.peer_tip_cbor);
     read_blob(f, state.own_tip_cbor);
-    read_blob(f, state.own_snap_cbor);
-    read_blob(f, state.peer_snap_cbor);
-    if (!f) throw std::runtime_error("merge state file truncated");
+    if (!f) throw std::runtime_error("merge state file truncated — start the merge anew "
+                                     "(bc merge prepare)");
     return state;
 }
 
@@ -7869,103 +7862,24 @@ static int cmd_merge_prepare(const fs::path& data_dir, int argc, char** argv) {
         std::cerr << "Branch is empty — append a stub block first: bc block stub\n";
         return 1;
     }
-    const auto snapshot = session.snapshot_for(ctx.user_id, leaf);
-
-    const auto tip_bytes  = Serializer::encode(tip);
-    const auto snap_bytes = Serializer::encode(snapshot);
-    std::cout << "tip:      " << to_hex(tip_bytes.data(),  tip_bytes.size())  << "\n";
-    std::cout << "snapshot: " << to_hex(snap_bytes.data(), snap_bytes.size()) << "\n";
-    std::cerr << "(send both blobs to your merge partner)\n";
-    std::cerr << "Next: bc merge create --peer-tip <TIP> --peer-snapshot <SNAP>\n";
+    const auto tip_bytes = Serializer::encode(tip);
+    std::cout << "tip: " << to_hex(tip_bytes.data(), tip_bytes.size()) << "\n";
+    std::cerr << "(send it to your merge partner)\n";
+    std::cerr << "Next: bc merge create --peer-tip <TIP>\n";
     return 0;
 }
 
-// Feed a completed merge into the persistent participant cache (sync.md §5.2) —
-// the raw material for fraud claims (blockchain.md §11.9).
-static void remember_merge(const fs::path& data_dir, const BranchTipInfo& own_tip,
-                           const MergeSnapshot& own_snap, const BranchTipInfo& peer_tip,
-                           const MergeSnapshot& peer_snap) {
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-    const Hash union_root = chainsync::record_merge(cache, own_tip, own_snap, peer_tip, peer_snap);
-    std::cerr << "Participant cache updated: union root " << to_hex(union_root.bytes) << "\n";
-}
-
-// bc merge create --peer-tip HEX --peer-snapshot HEX [--leaf L] [--depth N]
-// The initiator: verifies the partner's tip, unions snapshots, writes own half
-// into the branch, saves state. Prints the half to send to the partner.
+// bc merge create --peer-tip HEX [--leaf L]
+// The initiator: verifies the partner's tip, writes own half into the branch,
+// saves state. Prints the half to send to the partner.
 static int cmd_merge_create(const fs::path& data_dir, int argc, char** argv) {
     const auto peer_hex = flag_val(argc, argv, "--peer-tip");
-    const auto snap_hex = flag_val(argc, argv, "--peer-snapshot");
-    if (peer_hex.empty() || snap_hex.empty()) {
-        std::cerr << "Usage: bc merge create --peer-tip HEX --peer-snapshot HEX "
-                     "[--leaf L] [--depth N]\n";
+    if (peer_hex.empty()) {
+        std::cerr << "Usage: bc merge create --peer-tip HEX [--leaf L]\n";
         return 1;
     }
-
-    const auto peer_cbor     = from_hex_vec(peer_hex);
-    const auto partner_tip   = Serializer::decode_tip(peer_cbor.data(), peer_cbor.size());
-    const auto snap_cbor     = from_hex_vec(snap_hex);
-    const auto partner_snap  = Serializer::decode_snapshot(snap_cbor.data(), snap_cbor.size());
-
-    const NodeIndex leaf = parse_leaf_index(argc, argv);
-    Context ctx(data_dir, leaf);
-    MergeSession session(ctx.storage, ctx.validator);
-
-    session.verify_partner_tip(partner_tip);
-
-    const auto     now   = static_cast<Timestamp>(std::time(nullptr));
-    session.check_partner_time(partner_tip, now);   // no merging with the future (blockchain.md §9.4)
-    const auto     dep_s = flag_val(argc, argv, "--depth");
-    const uint32_t validated_depth =
-        dep_s.empty() ? 1u : static_cast<uint32_t>(std::stoul(dep_s));
-
-    // Pre-merge view of the own branch — write_half replaces the stored
-    // snapshot with the union, so capture both for the cache fill (sync.md §5.2).
-    const auto own_tip  = session.prepare_tip(ctx.user_id, leaf);
-    const auto own_snap = session.snapshot_for(ctx.user_id, leaf);
-
-    const Block half = session.write_half(own_tip, partner_tip, partner_snap, ctx.working_kp,
-                                          now, validated_depth);
-
-    MergeState state{};
-    state.half_block_index = half.address.block_index;
-    state.peer_tip_cbor    = peer_cbor;
-    state.own_tip_cbor     = Serializer::encode(own_tip);
-    state.own_snap_cbor    = Serializer::encode(own_snap);
-    state.peer_snap_cbor   = snap_cbor;
-    save_merge_state(data_dir, leaf, state);
-
-    const auto pid = to_hex(partner_tip.path.root.structural_pubkey.bytes);
-    std::cerr << "Partner verified: " << pid.substr(0, 16) << "...\n";
-    std::cerr << "MERGE half #" << half.address.block_index << " written.\n";
-    const auto half_bytes = Serializer::encode(half);
-    std::cout << "half: " << to_hex(half_bytes.data(), half_bytes.size()) << "\n";
-    std::cerr << "(send the half to partner, with your tip and snapshot; they read it and run: "
-                 "bc merge answer --peer-tip <TIP> --peer-snapshot <SNAP> --half <HALF>)\n";
-    std::cerr << "Next (after receiving partner's answer): bc merge finalize --answer <ANSWER>\n";
-    return 0;
-}
-
-// bc merge answer --peer-tip HEX --peer-snapshot HEX --half HEX [--leaf L] [--depth N]
-// The responder: reads the initiator's half — the «half:» line of their bc merge
-// create — and only if it takes our tip, at a time that is now by our clock, over
-// the same union (blockchain.md §6.4), writes own half, which takes that half
-// itself. Prints the answer to send back.
-static int cmd_merge_answer(const fs::path& data_dir, int argc, char** argv) {
-    const auto peer_hex = flag_val(argc, argv, "--peer-tip");
-    const auto snap_hex = flag_val(argc, argv, "--peer-snapshot");
-    const auto half_hex = flag_val(argc, argv, "--half");
-    if (peer_hex.empty() || snap_hex.empty() || half_hex.empty()) {
-        std::cerr << "Usage: bc merge answer --peer-tip HEX --peer-snapshot HEX --half HEX "
-                     "[--leaf L] [--depth N]\n";
-        return 1;
-    }
-    const auto  peer_cbor    = from_hex_vec(peer_hex);
-    const auto  partner_tip  = Serializer::decode_tip(peer_cbor.data(), peer_cbor.size());
-    const auto  snap_cbor    = from_hex_vec(snap_hex);
-    const auto  partner_snap = Serializer::decode_snapshot(snap_cbor.data(), snap_cbor.size());
-    const auto  half_cbor    = from_hex_vec(half_hex);
-    const Block half         = Serializer::decode_block(half_cbor.data(), half_cbor.size());
+    const auto peer_cbor   = from_hex_vec(peer_hex);
+    const auto partner_tip = Serializer::decode_tip(peer_cbor.data(), peer_cbor.size());
 
     const NodeIndex leaf = parse_leaf_index(argc, argv);
     Context ctx(data_dir, leaf);
@@ -7974,18 +7888,57 @@ static int cmd_merge_answer(const fs::path& data_dir, int argc, char** argv) {
     session.verify_partner_tip(partner_tip);
     const auto now = static_cast<Timestamp>(std::time(nullptr));
     session.check_partner_time(partner_tip, now);   // no merging with the future (blockchain.md §9.4)
-    const auto     dep_s = flag_val(argc, argv, "--depth");
-    const uint32_t validated_depth =
-        dep_s.empty() ? 1u : static_cast<uint32_t>(std::stoul(dep_s));
 
-    const auto own_tip  = session.prepare_tip(ctx.user_id, leaf);
-    const auto own_snap = session.snapshot_for(ctx.user_id, leaf);
-    session.check_partner_half(half, own_tip, partner_tip, now,
-                               MergeSnapshot::merge(own_snap, partner_snap));
+    const auto  own_tip = session.prepare_tip(ctx.user_id, leaf);
+    const Block half    = session.write_half(own_tip, partner_tip, ctx.working_kp, now);
+
+    MergeState state{};
+    state.half_block_index = half.address.block_index;
+    state.peer_tip_cbor    = peer_cbor;
+    state.own_tip_cbor     = Serializer::encode(own_tip);
+    save_merge_state(data_dir, leaf, state);
+
+    const auto pid = to_hex(partner_tip.path.root.structural_pubkey.bytes);
+    std::cerr << "Partner verified: " << pid.substr(0, 16) << "...\n";
+    std::cerr << "MERGE half #" << half.address.block_index << " written.\n";
+    const auto half_bytes = Serializer::encode(half);
+    std::cout << "half: " << to_hex(half_bytes.data(), half_bytes.size()) << "\n";
+    std::cerr << "(send the half to partner, with your tip; they read it and run: "
+                 "bc merge answer --peer-tip <TIP> --half <HALF>)\n";
+    std::cerr << "Next (after receiving partner's answer): bc merge finalize --answer <ANSWER>\n";
+    return 0;
+}
+
+// bc merge answer --peer-tip HEX --half HEX [--leaf L]
+// The responder: reads the initiator's half — the «half:» line of their bc merge
+// create — and only if it takes our tip, at a time that is now by our clock
+// (blockchain.md §6.4), writes own half, which takes that half itself. Prints
+// the answer to send back.
+static int cmd_merge_answer(const fs::path& data_dir, int argc, char** argv) {
+    const auto peer_hex = flag_val(argc, argv, "--peer-tip");
+    const auto half_hex = flag_val(argc, argv, "--half");
+    if (peer_hex.empty() || half_hex.empty()) {
+        std::cerr << "Usage: bc merge answer --peer-tip HEX --half HEX [--leaf L]\n";
+        return 1;
+    }
+    const auto  peer_cbor   = from_hex_vec(peer_hex);
+    const auto  partner_tip = Serializer::decode_tip(peer_cbor.data(), peer_cbor.size());
+    const auto  half_cbor   = from_hex_vec(half_hex);
+    const Block half        = Serializer::decode_block(half_cbor.data(), half_cbor.size());
+
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    MergeSession session(ctx.storage, ctx.validator);
+
+    session.verify_partner_tip(partner_tip);
+    const auto now = static_cast<Timestamp>(std::time(nullptr));
+    session.check_partner_time(partner_tip, now);   // no merging with the future (blockchain.md §9.4)
+
+    const auto own_tip = session.prepare_tip(ctx.user_id, leaf);
+    session.check_partner_half(half, own_tip, partner_tip, now);
     const Block answer = session.write_half(own_tip, MergeSession::tip_after(partner_tip, half),
-                                            partner_snap, ctx.working_kp, now, validated_depth);
+                                            ctx.working_kp, now);
     session.import_partner_data(partner_tip);
-    remember_merge(data_dir, own_tip, own_snap, partner_tip, partner_snap);
 
     const auto answer_bytes = Serializer::encode(answer);
     std::cout << "answer: " << to_hex(answer_bytes.data(), answer_bytes.size()) << "\n";
@@ -8011,17 +7964,14 @@ static int cmd_merge_finalize(const fs::path& data_dir, int argc, char** argv) {
     Context ctx(data_dir, leaf);
 
     const Block half = ctx.storage.get_block({ctx.user_id, leaf, state.half_block_index});
-    const auto peer_tip  = Serializer::decode_tip(state.peer_tip_cbor.data(), state.peer_tip_cbor.size());
-    const auto own_tip   = Serializer::decode_tip(state.own_tip_cbor.data(), state.own_tip_cbor.size());
-    const auto own_snap  = Serializer::decode_snapshot(state.own_snap_cbor.data(), state.own_snap_cbor.size());
-    const auto peer_snap = Serializer::decode_snapshot(state.peer_snap_cbor.data(), state.peer_snap_cbor.size());
+    const auto peer_tip = Serializer::decode_tip(state.peer_tip_cbor.data(), state.peer_tip_cbor.size());
+    const auto own_tip  = Serializer::decode_tip(state.own_tip_cbor.data(), state.own_tip_cbor.size());
 
     MergeSession session(ctx.storage, ctx.validator);
     // Against the half's own time: the answer may take a while by hand.
     session.check_partner_half(answer, MergeSession::tip_after(own_tip, half), peer_tip,
-                               half.timestamp_claimed, MergeSnapshot::merge(own_snap, peer_snap));
+                               half.timestamp_claimed);
     session.import_partner_data(peer_tip);
-    remember_merge(data_dir, own_tip, own_snap, peer_tip, peer_snap);
 
     fs::remove(merge_state_path(data_dir, leaf));
 
@@ -8034,37 +7984,17 @@ static int cmd_merge_finalize(const fs::path& data_dir, int argc, char** argv) {
 // ── Networked merge over the aggregator relay (sync.md §4.1) ──────────────────
 
 static void print_merge_result(const Block& blk) {
-    const Hash merge_hash = Crypto::hash_block(blk);
-    const MergePayload mp = Serializer::decode_merge_payload(
-        blk.payload.data(), blk.payload.size());
     std::cout << "merge block #" << blk.address.block_index
-              << "  hash: " << to_hex(merge_hash.bytes) << "\n";
-    std::cout << "union root: " << to_hex(mp.merkle_root.bytes) << "\n";
-    std::cerr << "Merge complete. Participant cache updated.\n";
+              << "  hash: " << to_hex(Crypto::hash_block(blk).bytes) << "\n";
+    std::cerr << "Merge complete.\n";
 }
 
-// Best-effort push of the local cache to the aggregator's snapshot warehouse
-// (sync.md §7.1) — gossip must not fail a completed merge.
-static void publish_cache_via(const std::string& via,
-                              const chainsync::ParticipantCache& cache) {
-    try {
-        chainsync::HttpSnapshotStore store(via);
-        const std::size_t n = chainsync::publish_cache(store, cache);
-        if (n > 0)
-            std::cerr << "Published " << n << " snapshot entr(ies) to " << via << "\n";
-    } catch (const std::exception& e) {
-        std::cerr << "snapshot publish skipped: " << e.what() << "\n";
-    }
-}
-
-// bc merge run --peer UID_HEX --via URL [--leaf L] [--depth N] [--timeout SEC]
-// Initiates one merge dialogue and drives it to completion over the relay.
+// bc merge run --peer UID_HEX --via URL [--leaf L] [--timeout SEC]
 static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
     const auto peer_hex = flag_val(argc, argv, "--peer");
     const auto via      = flag_val(argc, argv, "--via");
     if (peer_hex.empty() || via.empty()) {
-        std::cerr << "Usage: bc merge run --peer UID_HEX --via URL "
-                     "[--leaf L] [--depth N] [--timeout SEC]\n";
+        std::cerr << "Usage: bc merge run --peer UID_HEX --via URL [--leaf L] [--timeout SEC]\n";
         return 1;
     }
     UserId peer{};
@@ -8075,9 +8005,6 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
 
     const NodeIndex leaf    = parse_leaf_index(argc, argv);
     const long      timeout = std::stol(flag_val(argc, argv, "--timeout", "60"));
-    const auto      dep_s   = flag_val(argc, argv, "--depth");
-    const uint32_t  depth   = dep_s.empty() ? 1u
-                            : static_cast<uint32_t>(std::stoul(dep_s));
 
     Context ctx(data_dir, leaf);
 
@@ -8089,14 +8016,12 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
                   << " certificate(s)\n";
 
     MergeSession session(ctx.storage, ctx.validator);
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
     const auto now = static_cast<Timestamp>(std::time(nullptr));
     // The summary before the tip goes out in the OFFER (blockchain.md §6.8).
     if (ctx.storage.branch_tip_index(ctx.user_id, leaf).has_value())
         summary_before_merge(ctx, argc, argv, via, now);
     chainsync::MergeDialogue dialogue(
-        session, cache,
-        chainsync::MergeConfig{ctx.user_id, leaf, ctx.working_kp, now, depth});
+        session, chainsync::MergeConfig{ctx.user_id, leaf, ctx.working_kp, now});
     chainsync::HttpDialogueChannel channel(via, ctx.user_id);
     chainsync::DialoguePump pump(dialogue, channel, ctx.user_id, peer,
                                  chainsync::make_session_id());
@@ -8122,7 +8047,6 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
 
     if (dialogue.done()) {
         print_merge_result(*dialogue.merge_block());
-        publish_cache_via(via, cache);
         upload_block(ctx, via, *dialogue.merge_block());   // feeds discovery (sync.md §8)
         return 0;
     }
@@ -8132,14 +8056,13 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
     return 1;
 }
 
-// bc merge own --with NODE [--leaf L] [--depth N]
-// Internal merge (blockchain.md §3.2/blockchain.md §5.3): the --leaf branch (public vertex)
-// merges with own branch NODE in-process; both branches append MERGE blocks,
-// the second taking the first, and the vertex snapshot commits both.
+// bc merge own --with NODE [--leaf L]
+// Internal merge (blockchain.md §5.3): the --leaf branch merges with own branch
+// NODE in-process; both branches append MERGE blocks, the second taking the first.
 static int cmd_merge_own(const fs::path& data_dir, int argc, char** argv) {
     const auto with_s = flag_val(argc, argv, "--with");
     if (with_s.empty()) {
-        std::cerr << "Usage: bc merge own --with NODE_INDEX [--leaf L] [--depth N]\n";
+        std::cerr << "Usage: bc merge own --with NODE_INDEX [--leaf L]\n";
         return 1;
     }
     NodeIndex with = 0;
@@ -8160,18 +8083,14 @@ static int cmd_merge_own(const fs::path& data_dir, int argc, char** argv) {
 
     Context ctx(data_dir, leaf);
     const KeyPair with_kp = load_keypair(data_dir, with);   // branch init first
-    const auto     dep_s  = flag_val(argc, argv, "--depth");
-    const uint32_t depth  = dep_s.empty() ? 1u
-                          : static_cast<uint32_t>(std::stoul(dep_s));
     const auto now = static_cast<Timestamp>(std::time(nullptr));
 
     MergeSession session_a(ctx.storage, ctx.validator);
     MergeSession session_b(ctx.storage, ctx.validator);
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-    chainsync::MergeDialogue a(session_a, cache,
-        chainsync::MergeConfig{ctx.user_id, leaf, ctx.working_kp, now, depth});
-    chainsync::MergeDialogue b(session_b, cache,
-        chainsync::MergeConfig{ctx.user_id, with, with_kp, now, depth});
+    chainsync::MergeDialogue a(session_a,
+        chainsync::MergeConfig{ctx.user_id, leaf, ctx.working_kp, now});
+    chainsync::MergeDialogue b(session_b,
+        chainsync::MergeConfig{ctx.user_id, with, with_kp, now});
 
     // In-memory pump: deliver messages until both dialogues go quiet.
     std::deque<std::vector<uint8_t>> to_b, to_a;
@@ -8200,26 +8119,21 @@ static int cmd_merge_own(const fs::path& data_dir, int argc, char** argv) {
     return 0;
 }
 
-// bc merge serve --via URL [--leaf L] [--depth N] [--timeout SEC] [--once]
+// bc merge serve --via URL [--leaf L] [--timeout SEC] [--once]
 // Responder loop: picks up OFFERs from the own mailbox and answers each with
 // the given branch. --once exits after the first completed merge.
 static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
     const auto via = flag_val(argc, argv, "--via");
     if (via.empty()) {
-        std::cerr << "Usage: bc merge serve --via URL "
-                     "[--leaf L] [--depth N] [--timeout SEC] [--once]\n";
+        std::cerr << "Usage: bc merge serve --via URL [--leaf L] [--timeout SEC] [--once]\n";
         return 1;
     }
 
     const NodeIndex leaf    = parse_leaf_index(argc, argv);
     const bool      once    = flag_present(argc, argv, "--once");
     const long      timeout = std::stol(flag_val(argc, argv, "--timeout", "0"));
-    const auto      dep_s   = flag_val(argc, argv, "--depth");
-    const uint32_t  depth   = dep_s.empty() ? 1u
-                            : static_cast<uint32_t>(std::stoul(dep_s));
 
     Context ctx(data_dir, leaf);
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
     chainsync::HttpDialogueChannel channel(via, ctx.user_id);
 
     // One dialogue per (session, sender). Concurrent dialogues on the same
@@ -8229,14 +8143,13 @@ static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
         chainsync::MergeDialogue dialogue;
         chainsync::DialoguePump  pump;
 
-        Serving(Context& ctx, chainsync::ParticipantCache& cache, NodeIndex leaf,
-                uint32_t depth, chainsync::IDialogueChannel& ch,
+        Serving(Context& ctx, NodeIndex leaf, chainsync::IDialogueChannel& ch,
                 const chainsync::RelayEnvelope& env)
             : session(ctx.storage, ctx.validator)
-            , dialogue(session, cache,
+            , dialogue(session,
                        chainsync::MergeConfig{
                            ctx.user_id, leaf, ctx.working_kp,
-                           static_cast<Timestamp>(std::time(nullptr)), depth})
+                           static_cast<Timestamp>(std::time(nullptr))})
             , pump(dialogue, ch, ctx.user_id, env.from, env.session) {}
     };
     std::map<std::string, std::unique_ptr<Serving>> serving;
@@ -8262,8 +8175,7 @@ static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
                 if (ctx.storage.branch_tip_index(ctx.user_id, leaf).has_value())
                     summary_before_merge(ctx, argc, argv, via,
                                          static_cast<Timestamp>(std::time(nullptr)));
-                it = serving.emplace(key, std::make_unique<Serving>(
-                         ctx, cache, leaf, depth, channel, env)).first;
+                it = serving.emplace(key, std::make_unique<Serving>(ctx, leaf, channel, env)).first;
                 std::cerr << "Dialogue opened by "
                           << to_hex(env.from.bytes.data(), 8) << "...\n";
             }
@@ -8278,7 +8190,6 @@ static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
             auto& d = it->second->dialogue;
             if (d.done()) {
                 print_merge_result(*d.merge_block());
-                publish_cache_via(via, cache);
                 upload_block(ctx, via, *d.merge_block());   // feeds discovery (sync.md §8)
                 if (once) return 0;
                 it = serving.erase(it);
@@ -11926,145 +11837,13 @@ static int cmd_list(const fs::path& data_dir, int argc, char** argv) {
     return 0;
 }
 
-// ── Fraud / cache commands ────────────────────────────────────────────────────
-
-// bc cache list
-// Shows the persistent participant cache (sync.md §5): leaves and compositions.
-static int cmd_cache_list(const fs::path& data_dir) {
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-
-    const auto leaves = cache.leaves();
-    std::cout << "leaves (" << leaves.size() << "):\n";
-    for (const auto& entry : leaves) {
-        const auto& rec = entry.second;
-        std::cout << "  " << to_hex(entry.first.bytes) << "\n"
-                  << "    chain: " << to_hex(rec.ref.address.user_id.bytes) << "\n"
-                  << "    node: 0x" << std::hex << rec.ref.address.node_index
-                  << std::dec << "  block: #" << rec.ref.address.block_index
-                  << "\n    committed hash: " << to_hex(rec.ref.block_hash.bytes) << "\n";
-    }
-    const auto comps = cache.compositions();
-    std::cout << "compositions (" << comps.size() << "):\n";
-    for (const auto& entry : comps)
-        std::cout << "  " << to_hex(entry.first.bytes) << "\n"
-                  << "    = " << to_hex(entry.second.left_child.bytes) << "\n"
-                  << "    + " << to_hex(entry.second.right_child.bytes) << "\n";
-    return 0;
-}
-
-// bc cache publish --via URL
-// Pushes the local participant cache to an aggregator warehouse (sync.md §7.1).
-static int cmd_cache_publish(const fs::path& data_dir, int argc, char** argv) {
-    const auto via = flag_val(argc, argv, "--via");
-    if (via.empty()) {
-        std::cerr << "Usage: bc cache publish --via URL\n";
-        return 1;
-    }
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-    chainsync::HttpSnapshotStore store(via);
-    const std::size_t n = chainsync::publish_cache(store, cache);
-    std::cout << "published " << n << " new entr(ies) of "
-              << (cache.leaf_count() + cache.composition_count())
-              << " to " << via << "\n";
-    return 0;
-}
-
-// bc cache complete --via URL [--root HEX] [--leaf L]
-// Pulls everything missing under a snapshot root from the warehouse into the
-// local cache (sync.md §7.1). Default root: own branch's current snapshot.
-static int cmd_cache_complete(const fs::path& data_dir, int argc, char** argv) {
-    const auto via = flag_val(argc, argv, "--via");
-    if (via.empty()) {
-        std::cerr << "Usage: bc cache complete --via URL [--root HEX] [--leaf L]\n";
-        return 1;
-    }
-
-    Hash root{};
-    const auto root_hex = flag_val(argc, argv, "--root");
-    if (!root_hex.empty()) {
-        if (!from_hex(root_hex, root.bytes.data(), 32)) {
-            std::cerr << "Invalid --root hex (expected 64 hex chars)\n";
-            return 1;
-        }
-    } else {
-        const NodeIndex leaf = parse_leaf_index(argc, argv);
-        Context ctx(data_dir, leaf);
-        MergeSession session(ctx.storage, ctx.validator);
-        root = session.snapshot_for(ctx.user_id, leaf).merkle_root;
-    }
-
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-    chainsync::HttpSnapshotStore store(via);
-    const std::size_t added = chainsync::complete_cache(store, cache, root);
-    std::cout << "root:  " << to_hex(root.bytes) << "\n"
-              << "added: " << added << " entr(ies)  (cache now "
-              << cache.leaf_count() << " leaves / "
-              << cache.composition_count() << " compositions)\n";
-    return 0;
-}
-
-// bc fraud claim --kind (bad_sig|hash_mismatch) --target CHAIN/BLOCKHASH
-//                --merkle-root HEX --leaf-hash HEX [--reason TEXT] [--leaf L]
-// Builds a FraudClaim proof from the participant cache (sync.md §5.3, closes
-// blockchain.md §11.9), checks it locally, and writes the claim record into the
-// own chain (records.md §3A.1) only when the verdict is CONFIRMED — a refuted
-// claim carries zero weight, a fabricated one penalizes the accuser.
-// --target is the accused MERGE block, --merkle-root the root committed in its
-// payload, --leaf-hash the accused participant leaf (see 'bc cache list').
-static int cmd_fraud_claim(const fs::path& data_dir, int argc, char** argv) {
-    const auto kind     = flag_val(argc, argv, "--kind");
-    const auto target_s = flag_val(argc, argv, "--target");
-    const auto root_s   = flag_val(argc, argv, "--merkle-root");
-    const auto leaf_s   = flag_val(argc, argv, "--leaf-hash");
-    if ((kind != "bad_sig" && kind != "hash_mismatch") ||
-        target_s.empty() || root_s.empty() || leaf_s.empty()) {
-        std::cerr << "Usage: bc fraud claim --kind (bad_sig|hash_mismatch) "
-                     "--target CHAIN_HEX/BLOCKHASH_HEX --merkle-root HEX "
-                     "--leaf-hash HEX [--reason TEXT] [--leaf L]\n";
-        return 1;
-    }
-    Hash root{}, leaf_hash{};
-    if (!from_hex(root_s, root.bytes.data(), 32)) {
-        std::cerr << "Invalid --merkle-root (expected 64 hex chars)\n";
-        return 1;
-    }
-    if (!from_hex(leaf_s, leaf_hash.bytes.data(), 32)) {
-        std::cerr << "Invalid --leaf-hash (expected 64 hex chars)\n";
-        return 1;
-    }
-    const Ref target = parse_ref(target_s);
-
-    chainsync::ParticipantCache cache(data_dir / "sync_cache");
-    const auto proof = cache.build_proof_bytes(root, leaf_hash);
-    if (!proof) {
-        std::cerr << "No proof material: the leaf is not cached, or no composition "
-                     "chain links it\nto this root (see 'bc cache list').\n";
-        return 1;
-    }
-    std::cout << "proof: " << to_hex(proof->data(), proof->size()) << "\n";
-
-    const FraudVerdict v = FraudProof::verify(kind, proof->data(), proof->size(), root);
-    if (v == FraudVerdict::REFUTED_HONEST) {
-        std::cerr << "verdict: REFUTED_HONEST — the committed data shows no such defect.\n"
-                     "Claim NOT written (it would carry zero weight).\n";
-        return 1;
-    }
-    if (v == FraudVerdict::REFUTED_FABRICATED) {
-        std::cerr << "verdict: REFUTED_FABRICATED — the proof does not hold up.\n"
-                     "Claim NOT written (publishing it would penalize you as the accuser).\n";
-        return 1;
-    }
-    std::cerr << "verdict: CONFIRMED — writing FraudClaim to own chain.\n";
-
-    FraudClaim claim{target, kind, *proof, flag_val(argc, argv, "--reason")};
-    return cmd_write(data_dir, argc, argv,claim);
-}
-
-// ── Usage ─────────────────────────────────────────────────────────────────────
+// ── Fraud: checking accusations of the retired merge snapshot ──────────────────
+//
+// bc fraud claim, bc cache list|publish|complete went with the merge snapshot
+// (2026-11-14, blockchain.md §11.12): the cut checks every leaf at the door and
+// in each sample. FraudClaim records stay in chains, and their check stays.
 
 // bc fraud verify --kind (bad_sig|hash_mismatch) --proof HEX --merkle-root HEX
-// Checks a serialized FraudClaim proof against the accused block's committed root.
-// Pure computation — needs no identity/branch. Prints the verdict.
 static int cmd_fraud_verify(int argc, char** argv) {
     const auto kind    = flag_val(argc, argv, "--kind");
     const auto proof_s = flag_val(argc, argv, "--proof");
@@ -13008,20 +12787,19 @@ Merge over a relay (sync.md §4.1):
   merge run                        Initiate a merge and drive it to completion
     --peer UID_HEX                     partner's User ID
     --via  URL                         aggregator relay, e.g. https://host or http://host:8080
-    [--depth N] [--timeout SEC]        declared depth (1) / give-up time (60)
+    [--timeout SEC]                    give-up time (60)
   discover --via URL               Ranked merge-partner suggestions (sync.md §8)
   merge own --with NODE            Internal merge of two own branches: the
-    [--leaf L]                         --leaf branch (public vertex) commits NODE
+    [--leaf L]                         --leaf branch and NODE, a half in each
   merge serve --via URL            Respond to incoming merge OFFERs in a loop
-    [--depth N] [--timeout SEC]        SEC=0: run forever
+    [--timeout SEC]                    SEC=0: run forever
     [--once]                           exit after the first completed merge
 
 Merge, manual relay (blockchain.md §6.4 bilateral two-round protocol):
-  merge prepare                    Step 1: print own tip + snapshot blobs (send to partner)
-  merge create --peer-tip HEX      Step 2 (initiator): verify tip, union snapshots, write own half
-               --peer-snapshot HEX          print draft_hash [--depth N: declared depth]
+  merge prepare                    Step 1: print own tip (send to partner)
+  merge create --peer-tip HEX      Step 2 (initiator): verify tip, write own half, print it
   merge answer --peer-tip HEX      Step 3 (responder): read the initiator's half,
-    --peer-snapshot HEX --half HEX     write own half taking it, print the answer
+    --half HEX                         write own half taking it, print the answer
   merge finalize --answer HEX      Step 4 (initiator): read the answer, complete the merge
 
 Пломбы — «я видел это состояние» (blockchain.md §7.4, records.md §8.9):
@@ -13123,12 +12901,7 @@ Merge, manual relay (blockchain.md §6.4 bilateral two-round protocol):
   keypath who KEY_HEX [--via URL]  Привести ключ к цепи: сперва по своим узлам,
                                        потом по пути со склада — проверяя самому
 
-Fraud (records.md §3A, blockchain.md §6.5.6):
-  fraud claim --kind KIND          Build a proof from the sync cache and write a
-              --target REF                FraudClaim record (only when CONFIRMED)
-              --merkle-root HEX           KIND = bad_sig | hash_mismatch
-              --leaf-hash HEX             REF = accused merge block <chain>/<hash>
-              [--reason TEXT]             (leaf hashes: bc cache list)
+Fraud (records.md §3A; the merge snapshot it accused is retired, blockchain.md §11.12):
   fraud verify --kind KIND         Verify a FraudClaim proof against a committed root
                --proof HEX                 KIND = bad_sig | hash_mismatch
                --merkle-root HEX
@@ -13185,12 +12958,6 @@ Economy (records.md §11 — именные трудочасы, records.md §12.
                                        much of its turnover ever left its circle.
                                        Every figure carries its forging price;
                                        no score is ever computed.
-
-Sync cache (sync.md §5; gossip sync.md §7.1):
-  cache list                       List cached participant leaves and compositions
-  cache publish --via URL          Push the local cache to an aggregator warehouse
-  cache complete --via URL         Pull everything missing under a snapshot root
-                 [--root HEX]          (default: own branch's current snapshot)
 
 Other:
   list                             List all records in a branch
@@ -13289,16 +13056,12 @@ int main(int argc, char** argv) {
         else if (cmd == "keypath"   && subcmd == "publish") return cmd_keypath_publish(data_dir, argc, argv);
         else if (cmd == "keypath"   && subcmd == "who")     return cmd_keypath_who(data_dir, argc, argv);
         else if (cmd == "fraud"     && subcmd == "verify")  return cmd_fraud_verify(argc, argv);
-        else if (cmd == "fraud"     && subcmd == "claim")   return cmd_fraud_claim(data_dir, argc, argv);
         else if (cmd == "revoke"    && subcmd == "create")  return cmd_revoke_create(data_dir, argc, argv);
         else if (cmd == "revoke"    && subcmd == "verify")  return cmd_revoke_verify(argc, argv);
         else if (cmd == "revoke"    && subcmd == "status")  return cmd_revoke_status(data_dir, argc, argv);
         else if (cmd == "revoke"    && subcmd == "publish") return cmd_revoke_publish(data_dir, argc, argv);
         else if (cmd == "revoke"    && subcmd == "fetch")   return cmd_revoke_fetch(data_dir, argc, argv);
         else if (cmd == "revoke"    && subcmd == "blocks")  return cmd_revoke_blocks(data_dir, argc, argv);
-        else if (cmd == "cache"     && subcmd == "list")    return cmd_cache_list(data_dir);
-        else if (cmd == "cache"     && subcmd == "publish") return cmd_cache_publish(data_dir, argc, argv);
-        else if (cmd == "cache"     && subcmd == "complete")return cmd_cache_complete(data_dir, argc, argv);
         else if (cmd == "wallet")                           return cmd_wallet(data_dir, argc, argv);
         else if (cmd == "trust")                            return cmd_trust(data_dir, argc, argv);
         else if (cmd == "ideas"     && subcmd == "top")     return cmd_ideas_top(argc, argv);

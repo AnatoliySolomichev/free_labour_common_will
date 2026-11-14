@@ -71,8 +71,6 @@ struct AggregatorStorage::Impl {
     MDB_dbi  dbi_blk   = 0; // blocks:      block_key  → CBOR(Block)
     MDB_dbi  dbi_hash  = 0; // hashes:      block_hash → block_key
     MDB_dbi  dbi_idea  = 0; // ideas:       payload_hash → N×40B witness list
-    MDB_dbi  dbi_leaf  = 0; // snap_leaves: leaf_hash → opaque LeafRecord bytes
-    MDB_dbi  dbi_comp  = 0; // snap_comps:  parent_root → left‖right (64B)
     MDB_dbi  dbi_rev   = 0; // revocation_shelf: chain(32)‖author(4)‖record hash(32) → seq(8)‖certificate
                             //   bytes; the one-byte key 0x00 → the last seq given out
     MDB_dbi  dbi_kpath = 0; // keypaths: signing_key(32)‖blake2b(bytes)(32) → node path bytes
@@ -109,8 +107,6 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
     if ((rc = mdb_dbi_open(txn, "blocks",      MDB_CREATE, &impl_->dbi_blk))  != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "hashes",      MDB_CREATE, &impl_->dbi_hash)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "ideas",       MDB_CREATE, &impl_->dbi_idea)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "snap_leaves", MDB_CREATE, &impl_->dbi_leaf)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "snap_comps",  MDB_CREATE, &impl_->dbi_comp)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "revocation_shelf", MDB_CREATE, &impl_->dbi_rev)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "keypaths",    MDB_CREATE, &impl_->dbi_kpath)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "arrivals",    MDB_CREATE, &impl_->dbi_arr))   != MDB_SUCCESS ||
@@ -775,33 +771,6 @@ std::vector<Hash> all_keys(MDB_env* env, MDB_dbi dbi, const char* op) {
 
 } // anonymous namespace
 
-bool AggregatorStorage::put_snapshot_leaf(const Hash& leaf_hash,
-                                          const std::vector<uint8_t>& bytes) {
-    return put_opaque(impl_->env, impl_->dbi_leaf, leaf_hash, bytes, "put_snap_leaf");
-}
-
-bool AggregatorStorage::put_snapshot_composition(const Hash& parent_root,
-                                                 const std::vector<uint8_t>& bytes) {
-    return put_opaque(impl_->env, impl_->dbi_comp, parent_root, bytes, "put_snap_comp");
-}
-
-std::optional<std::vector<uint8_t>>
-AggregatorStorage::get_snapshot_leaf(const Hash& leaf_hash) const {
-    return get_opaque(impl_->env, impl_->dbi_leaf, leaf_hash, "get_snap_leaf");
-}
-
-std::optional<std::vector<uint8_t>>
-AggregatorStorage::get_snapshot_composition(const Hash& parent_root) const {
-    return get_opaque(impl_->env, impl_->dbi_comp, parent_root, "get_snap_comp");
-}
-
-std::vector<Hash> AggregatorStorage::all_snapshot_leaf_hashes() const {
-    return all_keys(impl_->env, impl_->dbi_leaf, "snap_leaf_manifest");
-}
-
-std::vector<Hash> AggregatorStorage::all_snapshot_composition_roots() const {
-    return all_keys(impl_->env, impl_->dbi_comp, "snap_comp_manifest");
-}
 
 // ── Revocation shelf (sync.md §7.2; blockchain.md §6.7 rule 8) ────────────────
 //

@@ -173,10 +173,8 @@ start vera
 AP="$(bcx anna merge prepare 2>"$work/prepare_anna.log")"
 VP="$(bcx vera merge prepare 2>"$work/prepare_vera.log")"
 grep -E "Summary #" "$work/prepare_anna.log" | show
-HALF="$(bcx anna merge create --peer-tip "$(field tip <<<"$VP")" \
-            --peer-snapshot "$(field snapshot <<<"$VP")" 2>/dev/null | field half)"
-ANS="$(bcx vera merge answer --peer-tip "$(field tip <<<"$AP")" \
-           --peer-snapshot "$(field snapshot <<<"$AP")" --half "$HALF" 2>/dev/null | field answer)"
+HALF="$(bcx anna merge create --peer-tip "$(field tip <<<"$VP")" 2>/dev/null | field half)"
+ANS="$(bcx vera merge answer --peer-tip "$(field tip <<<"$AP")" --half "$HALF" 2>/dev/null | field answer)"
 OUT="$(run anna merge finalize --answer "$ANS")"; printf '%s\n' "$OUT" | grep -E 'merge block|complete' | show
 check "у Анны перед половиной — сводка" "$(kinds anna 2)" "сводка слияние "
 check "ручное слияние состоялось" "$(count "$OUT" 'Merge complete')" "1"

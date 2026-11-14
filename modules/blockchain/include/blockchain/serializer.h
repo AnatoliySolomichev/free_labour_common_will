@@ -1,7 +1,6 @@
 #pragma once
 
 #include "types.h"
-#include "merge_snapshot.h"
 #include "fraud.h"
 #include "revocation.h"
 #include "key_path.h"
@@ -29,7 +28,6 @@ public:
     static ReplacementPayload decode_replacement_payload(const uint8_t* data, size_t len);
     static std::vector<uint8_t> encode(const MergePayload& payload);
     static std::vector<uint8_t> encode(const ExternalRef& ref);
-    static std::vector<uint8_t> encode(const MergeSnapshot& snapshot);
     static std::vector<uint8_t> encode(const FraudProofData& proof);
     static std::vector<uint8_t> encode(const RevocationPayload& payload);
     static std::vector<uint8_t> encode(const RevocationCertificate& cert);
@@ -59,7 +57,6 @@ public:
     static Block         decode_block        (const uint8_t* data, size_t len);
     static BranchTipInfo decode_tip          (const uint8_t* data, size_t len);
     static MergePayload  decode_merge_payload(const uint8_t* data, size_t len);
-    static MergeSnapshot decode_snapshot     (const uint8_t* data, size_t len);
     static FraudProofData decode_fraud_proof (const uint8_t* data, size_t len);
     static RevocationPayload decode_revocation_payload(const uint8_t* data, size_t len);
     static RevocationCertificate decode_revocation_cert(const uint8_t* data, size_t len);

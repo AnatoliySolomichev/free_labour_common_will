@@ -31,14 +31,9 @@ struct IdeaInfo {
 //   "blocks"      — block_key(40B) → CBOR(Block)
 //   "hashes"      — block_hash(32B) → block_key(40B)   (for sync dedup)
 //   "ideas"       — payload_hash(32B) → N×40B witness list
-//   "snap_leaves" — leaf_hash(32B) → opaque LeafRecord bytes (sync.md §7.1)
-//   "snap_comps"  — parent_root(32B) → left‖right (64B)
-//
-// The snapshot tables are a dumb warehouse: values are stored verbatim and
-// never parsed — the *fetching* node verifies an entry against its own key
-// (sync.md §7.1). First write wins: overwriting is refused, so a later
-// attacker cannot displace an honest entry; a bogus first write is useless —
-// clients discard it on verification.
+// The tables "snap_leaves" and "snap_comps" of old stores — the warehouse of
+// the merge snapshot, retired 2026-11-14 (blockchain.md §11.12) — stay where
+// they lie and are not opened.
 
 class AggregatorStorage {
 public:
@@ -125,16 +120,6 @@ public:
     // (drop_revocation) change what stands without a count telling it — each
     // takes a fresh id, so the views recompute.
     uint64_t instance_id() const noexcept { return instance_id_.load(); }
-
-    // Snapshot warehouse (sync.md §7.1). Values are opaque bytes.
-    // put_* return false when the key already exists (first write wins).
-    // Throws: StorageError on LMDB failure.
-    bool put_snapshot_leaf(const Hash& leaf_hash, const std::vector<uint8_t>& bytes);
-    bool put_snapshot_composition(const Hash& parent_root, const std::vector<uint8_t>& bytes);
-    std::optional<std::vector<uint8_t>> get_snapshot_leaf(const Hash& leaf_hash) const;
-    std::optional<std::vector<uint8_t>> get_snapshot_composition(const Hash& parent_root) const;
-    std::vector<Hash> all_snapshot_leaf_hashes() const;
-    std::vector<Hash> all_snapshot_composition_roots() const;
 
     // Revocation shelf (sync.md §7.2; blockchain.md §6.7 rule 8): one certificate
     // per record — keyed chain(32)‖author(4)‖hash of the REVOCATION block(32) —

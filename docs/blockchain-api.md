@@ -190,24 +190,12 @@ struct MergePayload {
     BlockAddress partner_last_address;  // что взято: вершина партнёра, у ответчика — половина инициатора
     Hash         partner_last_hash;     // хеш взятого блока
     Timestamp    merge_timestamp;       // UTC, время слияния по часам автора
-    Hash         merkle_root;           // обязательство снимка (blockchain.md §6.5.1)
-    uint32_t     validated_depth;       // само-декларированная глубина (blockchain.md §6.5.5)
 };
 ```
 
-CBOR — карта из ключей 0, 1, 2, 3, 5 в порядке полей. Ключ 4 — `hll_hash`, отпечаток счётчика HLL — снят 2026-11-14 и не переиспользуется (blockchain.md §11.12): `decode_merge_payload` читает и карту из шести ключей старых блоков, отбрасывая ключ 4; payload хранится байтами, поэтому отпечатки старых блоков не меняются.
+CBOR — карта из ключей 0, 1, 2 в порядке полей. Снимок слияния снят 2026-11-14 (blockchain.md §11.12), его ключи не переиспользуются: 3 — `merkle_root`, 4 — `hll_hash`, отпечаток счётчика HLL, 5 — `validated_depth`. `decode_merge_payload` читает и старые блоки — карту из пяти ключей (0, 1, 2, 3, 5) и из шести (0–5), — отбрасывая снятые поля. Payload хранится байтами, поэтому отпечатки старых блоков не меняются.
 
-Снимок, которым стороны обмениваются (blockchain.md §6.5.1), — один корень:
-
-```cpp
-struct MergeSnapshot {
-    Hash merkle_root;
-    static MergeSnapshot leaf(const ExternalRef& ref);                    // лист над блоком
-    static MergeSnapshot merge(const MergeSnapshot& a, const MergeSnapshot& b); // порядок детей — по байтам корней
-};
-```
-
-CBOR — `{0: merkle_root}`. `decode_snapshot` читает и снимок до 2026-11-14 — `{0: корень, 1: 2048 байт регистров}`, — отбрасывая регистры.
+`MergeSnapshot` с кодеком (`Serializer::encode(MergeSnapshot)`, `decode_snapshot`) и `IStorage::put_snapshot`/`get_snapshot` удалены тем же решением. Таблица `snapshots` в старом хранилище больше не открывается и остаётся лежать: хранилище с ней открывается и работает.
 
 ### 5.6. Payload KEY_ROTATION-блока
 
@@ -847,40 +835,31 @@ public:
     // Бросает: TimestampError
     void check_partner_time(const BranchTipInfo& partner_tip, Timestamp now) const;
 
-    // Снимок ветки для обмена: сохранённый, если ветка уже сливалась, иначе лист
-    // над вершиной (blockchain.md §6.5.1).
-    // Бросает: InvalidArgumentError (пустая ветка), StorageError, BlockNotFoundError
-    MergeSnapshot snapshot_for(const UserId& user_id, NodeIndex leaf_index) const;
-
     // Можно ли этой ветке начать двусторонний акт (blockchain.md §6.7).
     // Бросает: RevocationError
     void check_own_branch(const UserId& user_id, NodeIndex leaf_index,
                           const KeyPair& own_working_keypair) const;
 
     // Шаг 2: записать свою половину — MERGE-блок сразу за own_tip, берущий partner_tip.
-    // Объединяет снимки, коммитит merkle_root, сохраняет выросший снимок.
     // Блок подписан и лежит в ветке сразу; потом к нему ничего не добавляется.
     // Бросает: CryptoError, StorageError, NodeNotFoundError, RevocationError,
     //          ChainIntegrityError (ветка ушла дальше own_tip),
     //          InvalidArgumentError (своя или партнёрская ветка пуста)
     Block write_half(const BranchTipInfo& own_tip,
                      const BranchTipInfo& partner_tip,
-                     const MergeSnapshot& partner_snapshot,
                      const KeyPair&       own_working_keypair,
-                     Timestamp            merge_timestamp,
-                     uint32_t             validated_depth);
+                     Timestamp            merge_timestamp);
 
     // Шаг 3: прочитать половину партнёра, прежде чем ответить или принять ответ:
     // MERGE-блок сразу за partner_tip, берёт own_tip, время в пределах kClockSlack
-    // от now, коммитит merged — объединение обоих до-слиянных снимков.
+    // от now.
     // own_tip ответчика — его вершина; инициатора — tip_after(своя вершина, своя половина).
     // Подпись половины не проверяется: её проверяет тот, кто половину считает
     // (вход агрегатора и читатель, blockchain.md §6.4).
     // Бросает: ChainIntegrityError, TimestampError, SerializationError,
     //          InvalidArgumentError (пустая ветка партнёра)
     void check_partner_half(const Block& half, const BranchTipInfo& own_tip,
-                            const BranchTipInfo& partner_tip, Timestamp now,
-                            const MergeSnapshot& merged) const;
+                            const BranchTipInfo& partner_tip, Timestamp now) const;
 
     // Вершина tip, ушедшая на half: это берёт половина ответчика.
     static BranchTipInfo tip_after(const BranchTipInfo& tip, const Block& half);
@@ -895,8 +874,8 @@ public:
 
 ```
 Alice (инициатор)                     Bob (ответчик)
-prepare_tip()  ──── tip, snapshot ──►  verify_partner_tip()
-verify_partner_tip() ◄── tip, snapshot ── prepare_tip()
+prepare_tip()  ──────── tip ────────►  verify_partner_tip()
+verify_partner_tip() ◄────── tip ────── prepare_tip()
 write_half()   ────── половина ─────►  check_partner_half()
                                        write_half(tip_after(её tip, её половина))
 check_partner_half() ◄──── ответ ─────
@@ -1119,22 +1098,16 @@ BranchTipInfo tip_bob   = session_bob.prepare_tip  (bob_id,   leaf_bob);
 session_alice.verify_partner_tip(tip_bob);
 session_bob.verify_partner_tip  (tip_alice);
 
-MergeSnapshot snap_alice = session_alice.snapshot_for(alice_id, leaf_alice);
-MergeSnapshot snap_bob   = session_bob.snapshot_for  (bob_id,   leaf_bob);
-MergeSnapshot merged     = MergeSnapshot::merge(snap_alice, snap_bob);
-
 // Шаг 2: Алиса пишет свою половину
-Block half = session_alice.write_half(tip_alice, tip_bob, snap_bob,
-                                      alice_working_kp, now(), depth);
+Block half = session_alice.write_half(tip_alice, tip_bob, alice_working_kp, now());
 
 // Шаг 3: Боб читает её и отвечает своей половиной, которая берёт половину Алисы
-session_bob.check_partner_half(half, tip_bob, tip_alice, now(), merged);
+session_bob.check_partner_half(half, tip_bob, tip_alice, now());
 BranchTipInfo after_half = MergeSession::tip_after(tip_alice, half);
-Block answer = session_bob.write_half(tip_bob, after_half, snap_alice,
-                                      bob_working_kp, now(), depth);
+Block answer = session_bob.write_half(tip_bob, after_half, bob_working_kp, now());
 
 // Алиса читает ответ
-session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
+session_alice.check_partner_half(answer, after_half, tip_bob, now());
 ```
 
 ---
@@ -1156,6 +1129,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.16** — снят снимок слияния (задание 7 серии «отсечка», решение участника 2026-11-14, `blockchain.md §11.12`): `MergeSnapshot` и его кодек удалены; `MergePayload` — три поля, старые карты из пяти и шести ключей читаются; `MergeSession::snapshot_for` удалён, `write_half` и `check_partner_half` — без снимков и без `validated_depth`; `IStorage::put_snapshot`, `IStorage::get_snapshot` и таблица `snapshots` убраны.
 - **v0.15** — сквозное доказательство (решение участника 2026-11-14, `sync.md §13.9`): `ChainProof`, `ChainProofFailure`, `ChainProofResult`, `ChainProofCheck` (раздел 8в), кодек в `Serializer`, `Blockchain::prove_block`.
 - **v0.14** — `Crypto::random_below` для выборочной проверки отсечки (решение участника 2026-11-14, `sync.md §13.7`).
 - **v0.13** — сводка человека (решение участника 2026-11-14, `blockchain.md §5.6`): `BlockType::SUMMARY`, `BranchState`, `SeenCut`, `SummaryRef`, `SummaryPayload` (раздел 5.10; `KeyedRec` переехал в `types.h`); `Summary`, `SummaryProof` и их кодек (раздел 8б); `IStorage::put_summary_manifest`, `IStorage::get_summary_manifest`, таблица `summaries`; `Blockchain::branch_states`, `Blockchain::write_summary`, `Blockchain::last_summary`, `Blockchain::prove_branch`.

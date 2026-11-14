@@ -12,11 +12,14 @@ namespace blockchain {
 // Typical call order:
 //
 //   Alice (initiator)                     Bob (responder)
-//   prepare_tip()  ──── tip, snapshot ──►  verify_partner_tip()
-//   verify_partner_tip()  ◄── tip, snapshot ── prepare_tip()
+//   prepare_tip()  ──────── tip ───────►  verify_partner_tip()
+//   verify_partner_tip()  ◄──── tip ───── prepare_tip()
 //   write_half()   ────── her half ─────►  check_partner_half()
 //                                          write_half(tip_after(her tip, her half))
 //   check_partner_half() ◄── his half ───
+//
+// The halves carry no snapshot since 2026-11-14 (blockchain.md §11.12): who
+// is covered and how many, the cut tells (sync.md §13).
 class MergeSession {
 public:
     MergeSession(IStorage& storage, Validator& validator);
@@ -35,12 +38,6 @@ public:
     // Throws: TimestampError.
     void check_partner_time(const BranchTipInfo& partner_tip, Timestamp now) const;
 
-    // Current accumulated snapshot of a branch (blockchain.md §6.5.1): the stored
-    // snapshot if the branch has merged before, otherwise a fresh single-leaf
-    // snapshot over the current tip. Send this to the partner during a merge.
-    // Throws: InvalidArgumentError (empty branch), StorageError, BlockNotFoundError.
-    MergeSnapshot snapshot_for(const UserId& user_id, NodeIndex leaf_index) const;
-
     // Whether this branch may open a bilateral act now (blockchain.md §6.7): a
     // revoked branch is frozen, or goes on only under the key the revocation
     // named. Mirrors Blockchain::ensure_branch_writable; merges bypass the facade.
@@ -49,34 +46,29 @@ public:
                           const KeyPair& own_working_keypair) const;
 
     // Step 2: write own half: a MERGE block right after `own_tip` — the tip sent
-    // to the partner — that takes `partner_tip`. Unions the own snapshot with the
-    // partner's, commits the resulting merkle_root into the block, and
-    // retains the grown snapshot for the branch. validated_depth is the author's
-    // self-declared verification depth (blockchain.md §6.5.5). The block is signed
-    // and in the branch on return: nothing is added to it later. An unanswered
-    // half stays an ordinary block that fixes nothing (blockchain.md §5.2).
+    // to the partner — that takes `partner_tip`, at `merge_timestamp`. The
+    // block is signed and in the branch on return: nothing is added to it
+    // later. An unanswered half stays an ordinary block that fixes nothing
+    // (blockchain.md §5.2).
     // Throws: CryptoError, StorageError, NodeNotFoundError, RevocationError,
     //         ChainIntegrityError (own branch moved past `own_tip`),
     //         InvalidArgumentError (own or partner branch empty, blockchain.md §6.4).
     Block write_half(const BranchTipInfo& own_tip,
                      const BranchTipInfo& partner_tip,
-                     const MergeSnapshot& partner_snapshot,
                      const KeyPair&       own_working_keypair,
-                     Timestamp            merge_timestamp,
-                     uint32_t             validated_depth);
+                     Timestamp            merge_timestamp);
 
     // Step 3: read the partner's half before answering it, or before taking the
     // answer (blockchain.md §6.4): a MERGE block right after `partner_tip` that
-    // takes `own_tip`, at a time within kClockSlack of our `now`, committing
-    // `merged` — the union of both pre-merge snapshots. The responder's own_tip is
-    // its tip; the initiator's is tip_after(own tip, own half). The half's signature
-    // is not checked here: whoever counts it does — the aggregator's door, the
-    // reader — and a side would need all the partner's key changes for it.
+    // takes `own_tip`, at a time within kClockSlack of our `now`. The
+    // responder's own_tip is its tip; the initiator's is tip_after(own tip, own
+    // half). The half's signature is not checked here: whoever counts it does —
+    // the aggregator's door, the reader — and a side would need all the
+    // partner's key changes for it.
     // Throws: ChainIntegrityError, TimestampError, SerializationError,
     //         InvalidArgumentError (empty partner branch).
     void check_partner_half(const Block& half, const BranchTipInfo& own_tip,
-                            const BranchTipInfo& partner_tip, Timestamp now,
-                            const MergeSnapshot& merged) const;
+                            const BranchTipInfo& partner_tip, Timestamp now) const;
 
     // `tip` moved on to `half`: what the responder's half takes, and what the
     // initiator reads the answer against.

@@ -16,14 +16,14 @@
 #   7.  deal                — полный цикл сделки (берусь → найм → работа → расчёт)
 #   8.  transfer            — движение бумаги: своя эмиссия, оборот, погашение
 #   9.  wallet / rates      — кошельки, долг, сетевые ставки; оферта, отказ, залог под выкуп
-#  10.  merge / discover    — взаимное заверение, растущий граф (DAG), кеш участников;
+#  10.  merge / discover    — взаимное заверение, растущий граф (DAG);
 #                             просрочка оферты, закреплённая слиянием
 #  11.  seal                — пломбы (слепые и открытые)
 #  12.  pledge / ideas top  — финансирование идей трудочасами
 #  13.  trust / chain info  — экономический след (слои 1–3, ИР-010)
 #  14.  concept link / copy — граф знаний: связи, композиты, копии, реакции
 #  15.  revoke              — компрометация ключа: отзыв, замена, сертификат
-#  16.  fraud / cache       — инструменты обвинений и сырой набор участников
+#  16.  fraud              — проверка обвинения (самого обвинения больше не пишут: снимок слияния снят)
 #  17.  branch / block stub — ветки из любого узла (фирма/отдел), якорь времени
 #
 # Самодостаточно: поднимает свой агрегатор на отдельном порту, работает во
@@ -687,7 +687,7 @@ PY
 
 # ═════════════════════════════════════════════════════════════════════════════
 act "11. Взаимное заверение — растущий граф синхронизации, DAG (bc merge)"
-say "две ветки сливаются попарно; каждый merge несёт снимок охваченных участников"
+say "две ветки сливаются попарно; каждая половина берёт вершину партнёра — граф связан хешами"
 hr "кому сливаться в первую очередь (bc discover — по графу обмена)"
 bcp anna discover --via "$VIA" \
   | python3 -c 'import sys,json; d=json.load(sys.stdin); [print("   •",c["chain"][:12]+"…","score %.1f"%c["score"],"объём обмена %.0fч"%c["econ_volume"]) for c in d[:5]]' 2>/dev/null || true
@@ -698,11 +698,11 @@ merge_pair() {
     bcp "$b" merge serve --via "$VIA" --once --timeout 30 >"$work/serve_$b.log" 2>&1 &
     local sv=$!
     sleep 0.6
-    bcp "$a" merge run --peer "${CID[$b]}" --via "$VIA" --depth 1 --timeout 30 >"$work/run_$a.log" 2>&1 || true
+    bcp "$a" merge run --peer "${CID[$b]}" --via "$VIA" --timeout 30 >"$work/run_$a.log" 2>&1 || true
     wait "$sv" 2>/dev/null || true
-    local root
-    root="$(after 'union root: ' <"$work/run_$a.log")"
-    printf '   ✓ %-8s ⟷ %-8s   union root: %s…\n' "${NAME[$a]}" "${NAME[$b]}" "${root:0:16}"
+    local blk
+    blk="$(after '  hash: ' <"$work/run_$a.log")"
+    printf '   ✓ %-8s ⟷ %-8s   блок слияния: %s…\n' "${NAME[$a]}" "${NAME[$b]}" "${blk:0:16}"
 }
 hr "рост графа: 6 попарных слияний (порядок растёт вдоль цепочки)"
 merge_pair anna  boris
@@ -719,14 +719,11 @@ if command -v faketime >/dev/null; then
     bcp irina merge serve --via "$VIA" --once --timeout 4 >"$work/serve_irina.log" 2>&1 &
     sv_irina=$!
     sleep 0.6
-    OUT_future_merge="$(bcp petr merge run --peer "${CID[irina]}" --via "$VIA" --depth 1 \
+    OUT_future_merge="$(bcp petr merge run --peer "${CID[irina]}" --via "$VIA" \
                         --timeout 4 2>&1 || true)"
     grep -E "merge failed" <<<"$OUT_future_merge" | sed 's/^/   /' || true
     wait "$sv_irina" 2>/dev/null || true
 fi
-
-hr "сырой набор участников в кеше (bc cache list — из него строятся доказательства)"
-bcp anna cache list | sed 's/^/   /' | head -18
 
 hr "просрочка оферты: насколько твёрдо она умерла (economy.md §8.14)"
 say "Фёдор возит Татьяну; она платит своей бумагой — у Фёдора вексель Татьяны на 2ч"

@@ -196,7 +196,7 @@ DINA="$(chain_of dina)"
 bcx dina merge serve --via "$VIA" --once --timeout 30 >"$work/serve.log" 2>&1 &
 serve_pid=$!
 sleep 0.5
-run vera merge run --peer "$DINA" --via "$VIA" --depth 1 --timeout 30 | tail -1 | show
+run vera merge run --peer "$DINA" --via "$VIA" --timeout 30 | tail -1 | show
 wait "$serve_pid" || true; serve_pid=""
 grep -E 'refreshed|merge block' "$work/serve.log" | show
 check "отвечающий подтянул обе записи — вора и Веры" \

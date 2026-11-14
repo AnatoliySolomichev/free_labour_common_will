@@ -163,26 +163,22 @@ TEST_F(MergeSessionTest, FullMergeProtocol) {
     EXPECT_NO_THROW(alice_->ms->verify_partner_tip(bob_tip));
     EXPECT_NO_THROW(bob_->ms->verify_partner_tip(alice_tip));
 
-    // Step 2: Alice writes her half (snapshots exchanged first): it is signed
-    // and in her branch at once.
+    // Step 2: Alice writes her half: it is signed and in her branch at once.
     Timestamp ts = 2'000LL;
-    MergeSnapshot alice_snap = alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF);
-    MergeSnapshot bob_snap   = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot merged = MergeSnapshot::merge(alice_snap, bob_snap);
 
     const Block alice_half =
-        alice_->ms->write_half(alice_tip, bob_tip, bob_snap, alice_leaf, ts, 1u);
+        alice_->ms->write_half(alice_tip, bob_tip, alice_leaf, ts);
     EXPECT_TRUE(alice_->storage->has_block(alice_half.address));
 
     // Step 3: Bob reads it and answers: his half takes hers itself.
-    EXPECT_NO_THROW(bob_->ms->check_partner_half(alice_half, bob_tip, alice_tip, ts, merged));
+    EXPECT_NO_THROW(bob_->ms->check_partner_half(alice_half, bob_tip, alice_tip, ts));
     const BranchTipInfo alice_after = MergeSession::tip_after(alice_tip, alice_half);
     const Block bob_half =
-        bob_->ms->write_half(bob_tip, alice_after, alice_snap, bob_leaf, ts, 1u);
+        bob_->ms->write_half(bob_tip, alice_after, bob_leaf, ts);
     EXPECT_TRUE(bob_->storage->has_block(bob_half.address));
 
     // Alice reads the answer against her half.
-    EXPECT_NO_THROW(alice_->ms->check_partner_half(bob_half, alice_after, bob_tip, ts, merged));
+    EXPECT_NO_THROW(alice_->ms->check_partner_half(bob_half, alice_after, bob_tip, ts));
 
     const MergePayload alice_mp = Serializer::decode_merge_payload(
         alice_half.payload.data(), alice_half.payload.size());
@@ -196,14 +192,11 @@ TEST_F(MergeSessionTest, FullMergeProtocol) {
     EXPECT_EQ(bob_mp.partner_last_hash,      Crypto::hash_block(alice_half));
     EXPECT_EQ(bob_half.prev_hash,            bob_tip.tip_hash);
 
-    // Both sides committed the same union snapshot (commutative merge).
-    EXPECT_EQ(alice_mp.merkle_root, bob_mp.merkle_root);
-    EXPECT_EQ(alice_mp.merkle_root, merged.merkle_root);
-    // New halves carry the root alone: five payload keys, no key 4
-    // (blockchain.md §11.12).
+    EXPECT_EQ(alice_mp.merge_timestamp,      ts);
+    // New halves carry no snapshot: three payload keys (blockchain.md §11.12).
     ASSERT_FALSE(alice_half.payload.empty());
-    EXPECT_EQ(alice_half.payload[0], 0xA5);
-    EXPECT_EQ(bob_half.payload[0], 0xA5);
+    EXPECT_EQ(alice_half.payload[0], 0xA3);
+    EXPECT_EQ(bob_half.payload[0], 0xA3);
 }
 
 // ── import_partner_data ───────────────────────────────────────────────────────
@@ -262,40 +255,6 @@ TEST_F(MergeSessionTest, ImportPartnerDataIdempotent) {
     EXPECT_NO_THROW(bob_->ms->import_partner_data(alice_tip));
 }
 
-// ── DAG snapshot accumulation across merges (blockchain.md §6.5) ────────────────────────────
-
-TEST_F(MergeSessionTest, DagSnapshotAccumulatesParticipants) {
-    auto carol = std::make_unique<UserCtx>(base_dir_, 3);
-
-    KeyPair alice_leaf = alice_->setup_leaf();
-    KeyPair bob_leaf   = bob_->setup_leaf();
-    KeyPair carol_leaf = carol->setup_leaf();
-    alice_->bc->append_data_block(alice_->root_kp.pub, LEAF, {0xAA}, alice_leaf, 1'000LL);
-    bob_->bc->append_data_block(  bob_->root_kp.pub,   LEAF, {0xBB}, bob_leaf,   1'000LL);
-    carol->bc->append_data_block( carol->root_kp.pub,  LEAF, {0xCC}, carol_leaf, 1'000LL);
-
-    // Alice ⋈ Bob → Alice's snapshot covers {A, B}
-    const MergeSnapshot alice_snap0 = alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF);
-    BranchTipInfo bob_tip = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
-    alice_->ms->verify_partner_tip(bob_tip);
-    MergeSnapshot bob_snap = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
-    alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), bob_tip, bob_snap,
-                           alice_leaf, 2'000LL, 1u);
-    const MergeSnapshot ab = MergeSnapshot::merge(alice_snap0, bob_snap);
-    EXPECT_EQ(alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF), ab);
-
-    // Alice ⋈ Carol → Alice's snapshot grows to {A, B, C}
-    BranchTipInfo carol_tip = carol->ms->prepare_tip(carol->root_kp.pub, LEAF);
-    alice_->ms->verify_partner_tip(carol_tip);
-    MergeSnapshot carol_snap = carol->ms->snapshot_for(carol->root_kp.pub, LEAF);
-    alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), carol_tip,
-                           carol_snap, alice_leaf, 3'000LL, 1u);
-    EXPECT_EQ(alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF),
-              MergeSnapshot::merge(ab, carol_snap));
-
-    carol.reset();
-}
-
 // ── merge precondition: both branches must be non-empty (blockchain.md §6.4) ─────────────────
 
 TEST_F(MergeSessionTest, WriteHalfEmptyOwnBranchThrows) {
@@ -305,12 +264,10 @@ TEST_F(MergeSessionTest, WriteHalfEmptyOwnBranchThrows) {
 
     BranchTipInfo bob_tip = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
     alice_->ms->verify_partner_tip(bob_tip);
-    MergeSnapshot bob_snap = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
 
     // Alice's branch is empty → cannot merge.
     EXPECT_THROW(
-        alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), bob_tip,
-                               bob_snap, alice_leaf, 1'000LL, 1u),
+        alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), bob_tip, alice_leaf, 1'000LL),
         InvalidArgumentError);
 }
 
@@ -323,10 +280,9 @@ TEST_F(MergeSessionTest, WriteHalfEmptyPartnerThrows) {
     BranchTipInfo bob_tip = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
     alice_->ms->verify_partner_tip(bob_tip);
 
-    // Empty partner → thrown before partner_snapshot is used (pass a default).
+    // Empty partner → refused: a half takes a block of the other side.
     EXPECT_THROW(
-        alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), bob_tip,
-                               MergeSnapshot{}, alice_leaf, 1'000LL, 1u),
+        alice_->ms->write_half(alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF), bob_tip, alice_leaf, 1'000LL),
         InvalidArgumentError);
 }
 
@@ -340,10 +296,9 @@ TEST_F(MergeSessionTest, ABranchThatMovedOnWritesNoHalf) {
 
     const BranchTipInfo alice_tip = alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF);
     const BranchTipInfo bob_tip   = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot bob_snap  = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
     alice_->bc->append_data_block(alice_->root_kp.pub, LEAF, {0x03}, alice_leaf, 1'500LL);
 
-    EXPECT_THROW(alice_->ms->write_half(alice_tip, bob_tip, bob_snap, alice_leaf, 2'000LL, 1u),
+    EXPECT_THROW(alice_->ms->write_half(alice_tip, bob_tip, alice_leaf, 2'000LL),
                  ChainIntegrityError);
 }
 
@@ -371,40 +326,34 @@ TEST_F(MergeSessionTest, AnAnswerIsWrittenOnlyAfterReadingTheHalf) {
     bob_->bc->append_data_block(bob_->root_kp.pub, LEAF, {0xBB}, bob_leaf, 1'000LL);
     const BranchTipInfo alice_tip  = alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF);
     const BranchTipInfo bob_tip    = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot alice_snap = alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF);
-    const MergeSnapshot bob_snap   = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot merged     = MergeSnapshot::merge(alice_snap, bob_snap);
     const Block half =
-        alice_->ms->write_half(alice_tip, bob_tip, bob_snap, alice_leaf, 2'000LL, 1u);
+        alice_->ms->write_half(alice_tip, bob_tip, alice_leaf, 2'000LL);
 
     // Алиса честна: в пределах допуска часов, берёт вершину Боба, то же объединение.
-    EXPECT_NO_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL + 300, merged));
+    EXPECT_NO_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL + 300));
     // Часы Боба ушли на час вперёд: половина Алисы для него — из прошлого.
-    EXPECT_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL + 3'600, merged),
+    EXPECT_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL + 3'600),
                  TimestampError);
     // Половина, которая берёт не ту вершину, — не отвечать.
     BranchTipInfo other = bob_tip;
     other.tip_hash.bytes[0] ^= 0xFF;
-    EXPECT_THROW(bob_->ms->check_partner_half(half, other, alice_tip, 2'000LL, merged),
-                 ChainIntegrityError);
-    // Другое объединение снимков — не то слияние.
-    EXPECT_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL, bob_snap),
+    EXPECT_THROW(bob_->ms->check_partner_half(half, other, alice_tip, 2'000LL),
                  ChainIntegrityError);
     // Блок без слияния — не слияние.
     Block data = half;
     data.type = BlockType::DATA;
-    EXPECT_THROW(bob_->ms->check_partner_half(data, bob_tip, alice_tip, 2'000LL, merged),
+    EXPECT_THROW(bob_->ms->check_partner_half(data, bob_tip, alice_tip, 2'000LL),
                  ChainIntegrityError);
 
     // Ответ, взявший вершину Алисы вместо её половины, ей ни о чём не говорит.
-    const Block stale = bob_->ms->write_half(bob_tip, alice_tip, alice_snap, bob_leaf, 2'000LL, 1u);
+    const Block stale = bob_->ms->write_half(bob_tip, alice_tip, bob_leaf, 2'000LL);
     EXPECT_THROW(alice_->ms->check_partner_half(stale, MergeSession::tip_after(alice_tip, half),
-                                                bob_tip, 2'000LL, merged),
+                                                bob_tip, 2'000LL),
                  ChainIntegrityError);
 }
 
-// A half written by a build before 2026-11-14 carries the retired key 4
-// (blockchain.md §11.12). It is still read: the union is checked by its root.
+// A half written by a build before 2026-11-14 carries the retired snapshot —
+// keys 3, 4, 5 (blockchain.md §11.12). It is still read and answered.
 TEST_F(MergeSessionTest, AnOldSixKeyHalfIsStillRead) {
     KeyPair alice_leaf = alice_->setup_leaf();
     KeyPair bob_leaf   = bob_->setup_leaf();
@@ -412,22 +361,19 @@ TEST_F(MergeSessionTest, AnOldSixKeyHalfIsStillRead) {
     bob_->bc->append_data_block(bob_->root_kp.pub, LEAF, {0xBB}, bob_leaf, 1'000LL);
     const BranchTipInfo alice_tip  = alice_->ms->prepare_tip(alice_->root_kp.pub, LEAF);
     const BranchTipInfo bob_tip    = bob_->ms->prepare_tip(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot alice_snap = alice_->ms->snapshot_for(alice_->root_kp.pub, LEAF);
-    const MergeSnapshot bob_snap   = bob_->ms->snapshot_for(bob_->root_kp.pub, LEAF);
-    const MergeSnapshot merged     = MergeSnapshot::merge(alice_snap, bob_snap);
-    Block half = alice_->ms->write_half(alice_tip, bob_tip, bob_snap, alice_leaf, 2'000LL, 1u);
+    Block half = alice_->ms->write_half(alice_tip, bob_tip, alice_leaf, 2'000LL);
 
-    // A5 … 05 <depth>  →  A6 … 04 bstr(32) 05 <depth>
+    // A3 … →  A6 … 03 bstr(32) 04 bstr(32) 05 <depth>
     const std::vector<uint8_t> enc = half.payload;
-    ASSERT_EQ(enc[0], 0xA5);
+    ASSERT_EQ(enc[0], 0xA3);
     std::vector<uint8_t> old{0xA6};
-    old.insert(old.end(), enc.begin() + 1, enc.end() - 2);
+    old.insert(old.end(), enc.begin() + 1, enc.end());
+    old.push_back(0x03); old.push_back(0x58); old.push_back(0x20);
+    old.insert(old.end(), 32, 0x11);
     old.push_back(0x04); old.push_back(0x58); old.push_back(0x20);
     old.insert(old.end(), 32, 0x28);
-    old.insert(old.end(), enc.end() - 2, enc.end());
+    old.push_back(0x05); old.push_back(0x01);
     half.payload = old;
 
-    EXPECT_NO_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL, merged));
-    EXPECT_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL, bob_snap),
-                 ChainIntegrityError);
+    EXPECT_NO_THROW(bob_->ms->check_partner_half(half, bob_tip, alice_tip, 2'000LL));
 }
