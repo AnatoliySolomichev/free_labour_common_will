@@ -93,6 +93,17 @@ if(TEST_E2E)
     set_tests_properties(e2e_summary_demo PROPERTIES
         DEPENDS "bc;aggregator_server" TIMEOUT 180)
 
+    # The cut (sync.md §13): rounds of 20 s on two aggregators, five chains
+    # check in and one does not, paths and absence, the neighbour's same root,
+    # the confirmation in the next round, a thief's summary off the line.
+    add_test(
+        NAME e2e_cut_demo
+        COMMAND ${CMAKE_COMMAND} -E env BUILD=${CMAKE_BINARY_DIR} PORT=19402
+                bash ${CMAKE_SOURCE_DIR}/docs/pilot/cut-demo.sh
+    )
+    set_tests_properties(e2e_cut_demo PROPERTIES
+        DEPENDS "bc;aggregator_server" TIMEOUT 180)
+
     # Browser extension (docs/extension.md): the native messaging host protocol,
     # and — when Node.js and Playwright are installed — the real Chromium; with
     # Firefox and geckodriver, the real Firefox with bc.xpi installed unsigned.

@@ -20,6 +20,8 @@
 #include <sync/dialogue_channel.h>
 #include <sync/participant_cache.h>
 #include <sync/snapshot_exchange.h>
+#include <sync/cut.h>
+#include <sync/wire_cbor.h>
 
 #include <httplib.h>
 
@@ -350,7 +352,7 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--re", "--hops", "--limit", "--from", "--speed",
     "--claim", "--video", "--mirror", "--name", "--better", "--text-file",
     "--stars", "--deal", "--browser", "--profile", "--extension-id", "--docker",
-    "--summary", "--at",
+    "--summary", "--at", "--epoch", "--period",
 };
 
 // True when a standalone flag (no value) is present.
@@ -6975,6 +6977,406 @@ static int cmd_summary_verify(int argc, char** argv) {
     return 0;
 }
 
+// ── The cut: the planetary hash of a round (sync.md §13) ─────────────────────
+
+struct CutRound {                          // what an aggregator says of a closed round
+    uint64_t  period = 0, epoch = 0;
+    KeyedRec  root;
+    Timestamp closed_at = 0;
+    std::vector<std::string> peers;        // a line per peer
+};
+struct CutLatest {
+    uint64_t                period = 0;
+    std::optional<CutRound> closed;        // the last closed round
+    uint64_t                open_epoch = 0, open_count = 0;
+};
+
+static std::optional<CutRound> cut_round_of(const records::json::Object& o) {
+    CutRound r;
+    r.period    = static_cast<uint64_t>(jnum(o, "period"));
+    r.epoch     = static_cast<uint64_t>(jnum(o, "epoch"));
+    r.closed_at = static_cast<Timestamp>(jnum(o, "closed_at"));
+    r.root.count = static_cast<uint64_t>(jnum(o, "count"));
+    if (!from_hex(jstr(o, "root"), r.root.hash.bytes.data(), 32)) return std::nullopt;
+    if (const auto* peers = jarr(o, "peers"))
+        for (const auto& p : peers->array) {
+            if (!p.is_object()) continue;
+            const std::string url = jstr(p.object, "url");
+            const auto* root = records::json::find(p.object, "root");
+            if (!root || !root->is_string())
+                r.peers.push_back(url + " — has not closed the round yet");
+            else if (jbool(p.object, "same", false))
+                r.peers.push_back(url + " — the same root");
+            else
+                r.peers.push_back(url + " — ANOTHER root " + root->string.substr(0, 16) + "…, " +
+                                  std::to_string(static_cast<uint64_t>(jnum(p.object, "count"))) +
+                                  " chain(s)");
+        }
+    return r;
+}
+
+// GET a cut route: the status and the body.
+static std::pair<int, std::string> cut_get(const std::string& via, const std::string& path) {
+    httplib::Client cli(via);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(30);
+    const auto res = cli.Get(path);
+    if (!res) return {0, ""};
+    return {res->status, res->body};
+}
+
+static std::string cut_error(int status, const std::string& body) {
+    if (status == 0) return "the aggregator did not answer";
+    try {
+        const auto v = records::json::Reader(body).read();
+        if (v.is_object() && !jstr(v.object, "error").empty()) return jstr(v.object, "error");
+    } catch (const records::json::JsonError&) {}
+    return "answer " + std::to_string(status);
+}
+
+static std::optional<CutLatest> fetch_cut_latest(const std::string& via, std::string* why) {
+    const auto [status, body] = cut_get(via, "/cut/latest");
+    if (status != 200 && status != 404) { *why = cut_error(status, body); return std::nullopt; }
+    try {
+        const auto v = records::json::Reader(body).read();
+        if (!v.is_object()) throw records::json::JsonError("not an object");
+        CutLatest l;
+        l.period = static_cast<uint64_t>(jnum(v.object, "period"));
+        if (const auto* open = records::json::find(v.object, "open"); open && open->is_object()) {
+            l.open_epoch = static_cast<uint64_t>(jnum(open->object, "epoch"));
+            l.open_count = static_cast<uint64_t>(jnum(open->object, "count"));
+        }
+        if (status == 200) l.closed = cut_round_of(v.object);
+        if (l.period == 0) throw records::json::JsonError("no period");
+        return l;
+    } catch (const records::json::JsonError&) {
+        *why = "the aggregator does not keep the cut (GET /cut/latest)";
+        return std::nullopt;
+    }
+}
+
+static std::optional<CutRound> fetch_cut_round(const std::string& via, uint64_t P, uint64_t E,
+                                               std::string* why) {
+    const auto [status, body] = cut_get(via, "/cut/" + std::to_string(P) + "/" + std::to_string(E));
+    if (status != 200) { *why = cut_error(status, body); return std::nullopt; }
+    try {
+        const auto v = records::json::Reader(body).read();
+        if (v.is_object())
+            if (auto r = cut_round_of(v.object)) return r;
+    } catch (const records::json::JsonError&) {}
+    *why = "the aggregator's answer does not read";
+    return std::nullopt;
+}
+
+static std::optional<chainsync::PathAnswer> fetch_cut_path(const std::string& via, uint64_t P,
+                                                           uint64_t E, const UserId& chain,
+                                                           std::string* why) {
+    const auto [status, body] = cut_get(via, "/cut/" + std::to_string(P) + "/" + std::to_string(E) +
+                                                 "/path/" + to_hex(chain.bytes));
+    if (status != 200) { *why = cut_error(status, body); return std::nullopt; }
+    try {
+        return chainsync::decode_path_answer(reinterpret_cast<const uint8_t*>(body.data()),
+                                             body.size());
+    } catch (const std::exception& e) {
+        *why = std::string("the path does not read: ") + e.what();
+        return std::nullopt;
+    }
+}
+
+// The own summary that is the chain's leaf in a window (sync.md §13.2): of the
+// summaries dated within it, the lowest node depth, the lower node, the lower number.
+static std::optional<Block> own_summary_in(Context& ctx, Timestamp from, Timestamp to) {
+    std::optional<Block> best;
+    for (const NodeIndex node : own_nodes(ctx)) {
+        const auto tip = ctx.storage.branch_tip_index(ctx.user_id, node);
+        if (!tip.has_value()) continue;
+        std::optional<Block> first;                       // the first in the window here
+        for (BlockIndex i = *tip + 1; i-- > 0;) {
+            Block b = ctx.storage.get_block({ctx.user_id, node, i});
+            if (b.timestamp_claimed < from) break;        // time only goes forward in a branch
+            if (b.type == BlockType::SUMMARY && b.timestamp_claimed < to) first = std::move(b);
+        }
+        if (!first) continue;
+        const auto rank = [](const Block& b) {
+            return std::make_tuple(node_depth(b.address.node_index), b.address.node_index,
+                                   b.address.block_index);
+        };
+        if (!best || rank(*first) < rank(*best)) best = std::move(first);
+    }
+    return best;
+}
+
+// The summary's signature and its place (sync.md §13.5): an own block by the
+// keys this device holds, another chain's the way any block from an
+// aggregator is checked; and whether it lies off the owner's line.
+static std::string check_summary_block(Context& ctx, const std::string& via, const Block& b) {
+    bool signed_ok = false;
+    if (b.address.user_id == ctx.user_id) {
+        try {
+            signed_ok = block_signed_by(
+                b, ctx.validator.key_at(ctx.user_id, b.address.node_index, b.address.block_index));
+        } catch (const std::exception&) {}
+    } else {
+        (void)fetch_import_revocations(ctx.storage, b.address.user_id, via, &ctx.user_id);
+        signed_ok = signed_by_branch(ctx, via, b);
+    }
+    if (!signed_ok) return "the summary is not signed by its branch";
+    if (!ctx.validator.owners_block(b))
+        return "the summary lies off the owner's line: it stays a leaf of the closed round, "
+               "and it has no weight (blockchain.md §6.7 rule 12)";
+    return "";
+}
+
+// A moment to the second: a round may be short.
+static std::string cut_time(Timestamp ts) {
+    const std::time_t t = static_cast<std::time_t>(ts);
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", std::gmtime(&t));
+    return buf;
+}
+
+static std::string cut_window_text(uint64_t P, uint64_t E) {
+    Timestamp from = 0, to = 0;
+    if (!chainsync::cut_window({P, E}, from, to)) return "(no window)";
+    return cut_time(from) + " — " + cut_time(to) + " UTC";
+}
+
+// Where a path of the own chain is kept: data_dir/cuts/<P>/<E>.path —
+// CBOR [period, epoch, root, summary block, path].
+static fs::path cut_path_file(const fs::path& data_dir, uint64_t P, uint64_t E) {
+    return data_dir / "cuts" / std::to_string(P) / (std::to_string(E) + ".path");
+}
+
+static void save_cut_path(const fs::path& data_dir, const CutRound& r, const chainsync::CutPath& p) {
+    std::vector<uint8_t> out;
+    chainsync::wire::put_head(out, 4, 5);
+    chainsync::wire::put_head(out, 0, r.period);
+    chainsync::wire::put_head(out, 0, r.epoch);
+    for (const auto& item : {Serializer::encode(r.root), Serializer::encode(p.summary),
+                             Serializer::encode(p.proof)})
+        out.insert(out.end(), item.begin(), item.end());
+    const auto file = cut_path_file(data_dir, r.period, r.epoch);
+    fs::create_directories(file.parent_path());
+    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    if (!f) throw std::runtime_error("cannot write " + file.string());
+}
+
+// The chain's path in a round, checked: «in, the path checks», «not in, the
+// absence checks», or why not. `steps` — the path's length when in.
+struct CutVerdict {
+    bool                           in = false, ok = false;
+    std::string                    why;     // when not ok, or a warning when ok
+    std::optional<chainsync::CutPath> path;
+};
+
+static CutVerdict check_chain_in_cut(Context& ctx, const std::string& via, const CutRound& r,
+                                     const UserId& chain) {
+    CutVerdict v;
+    std::string why;
+    const auto answer = fetch_cut_path(via, r.period, r.epoch, chain, &why);
+    if (!answer) { v.why = why; return v; }
+    if (answer->out) {
+        v.ok  = chainsync::check_cut_absence(*answer->out, chain, r.root);
+        v.why = v.ok ? "" : "the proof of absence does not check";
+        return v;
+    }
+    v.in = true;
+    const auto c = chainsync::check_cut_path(*answer->in, chain, {r.period, r.epoch}, r.root);
+    if (c != chainsync::CutCheck::ok) { v.why = chainsync::cut_check_text(c); return v; }
+    const std::string sig = check_summary_block(ctx, via, answer->in->summary);
+    if (!sig.empty() && sig.rfind("the summary is not signed", 0) == 0) { v.why = sig; return v; }
+    v.ok   = true;
+    v.why  = sig;                                      // a warning, when off the line
+    v.path = *answer->in;
+    return v;
+}
+
+static void print_cut_round(const CutRound& r) {
+    std::cout << "round " << r.epoch << " (period " << r.period << " s): "
+              << cut_window_text(r.period, r.epoch) << "\n";
+    std::cout << "  root: " << to_hex(r.root.hash.bytes) << "  chains: " << r.root.count
+              << "  closed " << cut_time(r.closed_at) << " UTC\n";
+    for (const auto& p : r.peers) std::cout << "  peer " << p << "\n";
+}
+
+// bc cut status --via URL
+static int cmd_cut_status(const fs::path& data_dir, int argc, char** argv) {
+    const auto via = flag_val(argc, argv, "--via");
+    if (via.empty()) { std::cerr << "Usage: bc cut status --via URL\n"; return 1; }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    std::string why;
+    const auto latest = fetch_cut_latest(via, &why);
+    if (!latest) { std::cerr << "cut status: " << why << "\n"; return 1; }
+    const uint64_t P = latest->period;
+    if (!latest->closed) {
+        std::cout << "no round closed yet (period " << P << " s)\n";
+    } else {
+        const CutRound& r = *latest->closed;
+        print_cut_round(r);
+        Timestamp from = 0, to = 0;
+        chainsync::cut_window({P, r.epoch}, from, to);
+        const auto mine = own_summary_in(ctx, from, to);
+        const CutVerdict v = check_chain_in_cut(ctx, via, r, ctx.user_id);
+        if (v.in && v.ok)
+            std::cout << "  me: in the round — my path checks (" << v.path->proof.siblings.size()
+                      << " steps)" << (v.why.empty() ? "" : "; ⚠ " + v.why) << "\n";
+        else if (v.in)
+            std::cout << "  me: in the round, but " << v.why << "\n";
+        else if (v.ok)
+            std::cout << "  me: not in the round — the proof of absence checks"
+                      << (mine ? " (my summary #" + std::to_string(mine->address.block_index) +
+                                     " of branch " + std::to_string(mine->address.node_index) +
+                                     " is dated in its window, and did not come in time)"
+                               : " (no summary of mine in its window)")
+                      << "\n";
+        else
+            std::cout << "  me: " << v.why << "\n";
+    }
+    Timestamp from = 0, to = 0;
+    chainsync::cut_window({P, latest->open_epoch}, from, to);
+    const auto open_mine = own_summary_in(ctx, from, to);
+    std::cout << "open round " << latest->open_epoch << ": " << latest->open_count
+              << " chain(s) checked in so far; me: "
+              << (open_mine ? "checked in (summary #" + std::to_string(open_mine->address.block_index) +
+                                  " of branch " + std::to_string(open_mine->address.node_index) + ")"
+                            : std::string("not yet — bc cut join"))
+              << "\n";
+    return 0;
+}
+
+// bc cut join --via URL [--leaf L]
+// Check in for the open round: a summary dated within its window, uploaded.
+// It confirms the last closed round when I was in it and my path checked.
+static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
+    const auto via = flag_val(argc, argv, "--via");
+    if (via.empty()) { std::cerr << "Usage: bc cut join --via URL [--leaf L]\n"; return 1; }
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    std::string why;
+    const auto latest = fetch_cut_latest(via, &why);
+    if (!latest) { std::cerr << "cut join: " << why << "\n"; return 1; }
+    const uint64_t  P   = latest->period;
+    const Timestamp now = static_cast<Timestamp>(std::time(nullptr));
+    const uint64_t  E   = chainsync::cut_epoch_of(now, P);
+    Timestamp from = 0, to = 0;
+    chainsync::cut_window({P, E}, from, to);
+    if (const auto have = own_summary_in(ctx, from, to)) {
+        std::cout << "round " << E << ": checked in already — summary #"
+                  << have->address.block_index << " of branch " << have->address.node_index
+                  << "; nothing written\n";
+        upload_block(ctx, via, *have);                    // it is on the aggregator, once more
+        return 0;
+    }
+    std::optional<SeenCut> seen;
+    std::string unconfirmed;
+    if (!latest->closed) {
+        unconfirmed = "no round closed yet";
+    } else {
+        const CutRound& r = *latest->closed;
+        const CutVerdict v = check_chain_in_cut(ctx, via, r, ctx.user_id);
+        if (v.in && v.ok)
+            seen = SeenCut{r.period, r.epoch, r.root};
+        else
+            unconfirmed = "round " + std::to_string(r.epoch) + ": " +
+                          (v.in ? v.why : v.ok ? std::string("I am not in it") : v.why);
+    }
+    const Block s = ctx.bc.write_summary(ctx.user_id, leaf, ctx.working_kp, now, seen);
+    upload_block(ctx, via, s);
+    std::cout << "round " << E << ": checked in — summary #" << s.address.block_index
+              << " of branch " << leaf << ", " << summary_payload(s).state.count << " branch(es)\n";
+    if (seen)
+        std::cout << "  confirms round " << seen->epoch << ": root "
+                  << to_hex(seen->root.hash.bytes).substr(0, 16) << "…, " << seen->root.count
+                  << " chain(s)\n";
+    else
+        std::cout << "  confirms no round: " << unconfirmed << "\n";
+    return 0;
+}
+
+static std::optional<CutRound> cut_round_asked(const std::string& via, int argc, char** argv,
+                                               std::string* why) {
+    uint64_t P = 0, E = 0;
+    const auto p_s = flag_val(argc, argv, "--period");
+    const auto e_s = flag_val(argc, argv, "--epoch");
+    if (!p_s.empty()) P = std::stoull(p_s);
+    if (!e_s.empty()) E = std::stoull(e_s);
+    if (P == 0 || e_s.empty()) {
+        const auto latest = fetch_cut_latest(via, why);
+        if (!latest) return std::nullopt;
+        if (P == 0) P = latest->period;
+        if (e_s.empty()) {
+            if (!latest->closed || latest->closed->period != P) {
+                *why = "no round closed yet";
+                return std::nullopt;
+            }
+            E = latest->closed->epoch;
+        }
+    }
+    return fetch_cut_round(via, P, E, why);
+}
+
+// bc cut path --via URL [--epoch E] [--period P]
+static int cmd_cut_path(const fs::path& data_dir, int argc, char** argv) {
+    const auto via = flag_val(argc, argv, "--via");
+    if (via.empty()) { std::cerr << "Usage: bc cut path --via URL [--epoch E] [--period P]\n"; return 1; }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    std::string why;
+    const auto r = cut_round_asked(via, argc, argv, &why);
+    if (!r) { std::cerr << "cut path: " << why << "\n"; return 1; }
+    print_cut_round(*r);
+    const CutVerdict v = check_chain_in_cut(ctx, via, *r, ctx.user_id);
+    if (v.in && v.ok) {
+        save_cut_path(data_dir, *r, *v.path);
+        std::cout << "my leaf: summary #" << v.path->summary.address.block_index << " of branch "
+                  << v.path->summary.address.node_index << ", "
+                  << to_hex(Crypto::hash_block(v.path->summary).bytes).substr(0, 16) << "…\n";
+        std::cout << "my path: " << v.path->proof.siblings.size() << " steps, it checks; kept in "
+                  << fs::relative(cut_path_file(data_dir, r->period, r->epoch), data_dir).string()
+                  << "\n";
+        if (!v.why.empty()) std::cout << "⚠ " << v.why << "\n";
+        return 0;
+    }
+    if (!v.in && v.ok) {
+        std::cout << "I am not in round " << r->epoch << ": the proof of absence checks\n";
+        return 0;
+    }
+    std::cout << "my path does NOT check: " << v.why << "\n";
+    return 1;
+}
+
+// bc cut verify --chain HEX --via URL [--epoch E] [--period P]
+static int cmd_cut_verify(const fs::path& data_dir, int argc, char** argv) {
+    const auto via     = flag_val(argc, argv, "--via");
+    const auto chain_s = flag_val(argc, argv, "--chain");
+    UserId chain{};
+    if (via.empty() || !from_hex(chain_s, chain.bytes.data(), 32)) {
+        std::cerr << "Usage: bc cut verify --chain HEX --via URL [--epoch E] [--period P]\n";
+        return 1;
+    }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    std::string why;
+    const auto r = cut_round_asked(via, argc, argv, &why);
+    if (!r) { std::cerr << "cut verify: " << why << "\n"; return 1; }
+    print_cut_round(*r);
+    const CutVerdict v = check_chain_in_cut(ctx, via, *r, chain);
+    if (v.in && v.ok) {
+        std::cout << "chain " << chain_s.substr(0, 16) << "… is in the round: its path checks ("
+                  << v.path->proof.siblings.size() << " steps); its leaf: summary #"
+                  << v.path->summary.address.block_index << " of branch "
+                  << v.path->summary.address.node_index << "\n";
+        if (!v.why.empty()) std::cout << "⚠ " << v.why << "\n";
+        return 0;
+    }
+    if (!v.in && v.ok) {
+        std::cout << "chain " << chain_s.substr(0, 16) << "… is not in round " << r->epoch
+                  << ": the proof of absence checks\n";
+        return 0;
+    }
+    std::cout << "does NOT check: " << v.why << "\n";
+    return 1;
+}
+
 // bc merge prepare [--leaf L]
 // Builds and prints your BranchTipInfo as a hex blob — send to your merge partner.
 static int cmd_merge_prepare(const fs::path& data_dir, int argc, char** argv) {
@@ -12095,6 +12497,19 @@ The person's summary — one hash over the tips of all branches (blockchain.md �
   Before a merge (merge run, merge serve, merge prepare) the vertex writes a
   summary when another branch moved since its last one; --no-summary skips it.
 
+The cut — one root over the summaries of every chain in a round (sync.md §13):
+  cut status --via URL             The last closed round: window, root, chains,
+                                       peers' roots; am I in it and does my path
+                                       check; have I checked in for the open round
+  cut join --via URL [--leaf L]    Check in: a summary dated within the open
+                                       round, uploaded; it confirms the last round
+                                       when I was in it and my path checked
+  cut path --via URL [--epoch E]   Fetch my path to the round's root, check it
+                                       (path, window, signature), keep it in
+                                       cuts/<P>/<E>.path; or check my absence
+  cut verify --chain HEX --via URL The same for another chain, nothing kept
+    [--epoch E] [--period P]
+
 Merge over a relay (sync.md §4.1):
   merge run                        Initiate a merge and drive it to completion
     --peer UID_HEX                     partner's User ID
@@ -12348,6 +12763,10 @@ int main(int argc, char** argv) {
         else if (cmd == "block"     && subcmd == "stub")    return cmd_block_stub(data_dir, argc, argv);
         else if (cmd == "block"     && subcmd == "push")    return cmd_block_push(data_dir, argc, argv);
         else if (cmd == "list")                             return cmd_list(data_dir, argc, argv);
+        else if (cmd == "cut"       && subcmd == "status")  return cmd_cut_status(data_dir, argc, argv);
+        else if (cmd == "cut"       && subcmd == "join")    return cmd_cut_join(data_dir, argc, argv);
+        else if (cmd == "cut"       && subcmd == "path")    return cmd_cut_path(data_dir, argc, argv);
+        else if (cmd == "cut"       && subcmd == "verify")  return cmd_cut_verify(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "write")   return cmd_summary_write(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "show")    return cmd_summary_show(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "prove")   return cmd_summary_prove(data_dir, argc, argv);

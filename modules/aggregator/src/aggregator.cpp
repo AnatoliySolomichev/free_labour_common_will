@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <ctime>
 #include <stdexcept>
 
@@ -79,6 +80,7 @@ struct AggregatorStorage::Impl {
     MDB_dbi  dbi_fork  = 0; // forks:    block_hash → CBOR(Block), a rival at a taken address
     MDB_dbi  dbi_frk_br = 0; // branch_rival: chain(32)‖node(4) → the rival's block_hash
     MDB_dbi  dbi_kp_ord = 0; // keypath_order: signing_key‖hash(bytes) → seq(8); 0x00 → the last seq
+    MDB_dbi  dbi_cut    = 0; // cuts: be64(period)‖be64(epoch) → a closed round (sync.md §13.3)
 };
 
 // ── Constructor / Destructor ──────────────────────────────────────────────────
@@ -113,7 +115,8 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "arrivals",    MDB_CREATE, &impl_->dbi_arr))   != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "forks",       MDB_CREATE, &impl_->dbi_fork))  != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "branch_rival", MDB_CREATE, &impl_->dbi_frk_br)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "keypath_order", MDB_CREATE, &impl_->dbi_kp_ord)) != MDB_SUCCESS) {
+        (rc = mdb_dbi_open(txn, "keypath_order", MDB_CREATE, &impl_->dbi_kp_ord)) != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "cuts",        MDB_CREATE, &impl_->dbi_cut))   != MDB_SUCCESS) {
         mdb_txn_abort(txn);
         throw StorageError(std::string("mdb_dbi_open: ") + mdb_strerror(rc));
     }
@@ -636,6 +639,84 @@ std::optional<std::vector<uint8_t>> get_opaque(MDB_env* env, MDB_dbi dbi,
 std::vector<Hash> all_keys(MDB_env* env, MDB_dbi dbi, const char* op);
 
 } // namespace
+
+namespace {
+
+std::array<uint8_t, 16> cut_db_key(uint64_t period, uint64_t epoch) {
+    std::array<uint8_t, 16> k{};
+    for (int i = 0; i < 8; ++i) {
+        k[i]     = static_cast<uint8_t>(period >> (56 - 8 * i));
+        k[8 + i] = static_cast<uint8_t>(epoch >> (56 - 8 * i));
+    }
+    return k;
+}
+
+uint64_t be64_at(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+} // namespace
+
+bool AggregatorStorage::put_cut(uint64_t period, uint64_t epoch,
+                                const std::vector<uint8_t>& bytes) {
+    auto k = cut_db_key(period, epoch);
+    MDB_val mk{k.size(), k.data()};
+    MDB_val mv{bytes.size(), const_cast<uint8_t*>(bytes.data())};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "put_cut");
+    int rc = mdb_put(txn, impl_->dbi_cut, &mk, &mv, MDB_NOOVERWRITE);
+    if (rc == MDB_KEYEXIST) { mdb_txn_abort(txn); return false; }   // a closed round stays
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "put_cut"); }
+    lcheck(mdb_txn_commit(txn), "put_cut");
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> AggregatorStorage::get_cut(uint64_t period,
+                                                              uint64_t epoch) const {
+    auto k = cut_db_key(period, epoch);
+    MDB_val mk{k.size(), k.data()};
+    MDB_val mv{};
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "get_cut");
+    int rc = mdb_get(txn, impl_->dbi_cut, &mk, &mv);
+    if (rc == MDB_NOTFOUND) { mdb_txn_abort(txn); return std::nullopt; }
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "get_cut"); }
+    std::vector<uint8_t> out(static_cast<const uint8_t*>(mv.mv_data),
+                             static_cast<const uint8_t*>(mv.mv_data) + mv.mv_size);
+    mdb_txn_abort(txn);
+    return out;
+}
+
+std::optional<uint64_t> AggregatorStorage::last_cut_epoch(uint64_t period) const {
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "last_cut_epoch");
+    MDB_cursor* cur;
+    if (mdb_cursor_open(txn, impl_->dbi_cut, &cur) != MDB_SUCCESS) {
+        mdb_txn_abort(txn);
+        return std::nullopt;
+    }
+    MDB_val mk{}, mv{};
+    int rc = MDB_NOTFOUND;
+    if (period == std::numeric_limits<uint64_t>::max()) {
+        rc = mdb_cursor_get(cur, &mk, &mv, MDB_LAST);
+    } else {
+        auto k = cut_db_key(period + 1, 0);          // the first key past this period
+        mk = MDB_val{k.size(), k.data()};
+        rc = mdb_cursor_get(cur, &mk, &mv, MDB_SET_RANGE);
+        rc = rc == MDB_SUCCESS ? mdb_cursor_get(cur, &mk, &mv, MDB_PREV)
+                               : mdb_cursor_get(cur, &mk, &mv, MDB_LAST);
+    }
+    std::optional<uint64_t> out;
+    if (rc == MDB_SUCCESS && mk.mv_size == 16) {
+        const auto* p = static_cast<const uint8_t*>(mk.mv_data);
+        if (be64_at(p) == period) out = be64_at(p + 8);
+    }
+    mdb_cursor_close(cur);
+    mdb_txn_abort(txn);
+    return out;
+}
 
 std::optional<Timestamp> AggregatorStorage::block_arrival(const Hash& block_hash) const {
     const auto v = get_opaque(impl_->env, impl_->dbi_arr, block_hash, "block_arrival");

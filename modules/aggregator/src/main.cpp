@@ -24,6 +24,10 @@ static void usage(const char* prog) {
               << "  --sync-interval N  Pull-sync interval in seconds (default: 30)\n"
               << "  --catalog PATH     Directory of catalog JSON files (docs/catalogs);\n"
               << "                     served at GET /catalog. Omitted → 501.\n"
+              << "  --cut-period N     Length of a round of the cut, seconds (default: 86400,\n"
+              << "                     sync.md §13.1)\n"
+              << "  --cut-grace N      Grace after a round's window before it closes,\n"
+              << "                     seconds (default: the period / 8)\n"
               << "\nExample:\n"
               << "  aggregator_server --port 8080 --db /data/agg\n"
               << "  aggregator_server --port 8081 --db /data/agg2 \\\n"
@@ -36,6 +40,7 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> peers;
     int          sync_interval = 30;
     std::string  catalog_dir;
+    aggregator::CutConfig cut;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -49,9 +54,17 @@ int main(int argc, char* argv[]) {
             sync_interval = std::stoi(argv[++i]);
         else if (arg == "--catalog" && i+1 < argc)
             catalog_dir = argv[++i];
+        else if (arg == "--cut-period" && i+1 < argc)
+            cut.period = std::stoull(argv[++i]);
+        else if (arg == "--cut-grace" && i+1 < argc)
+            cut.grace = std::stoull(argv[++i]);
         else if (arg == "--help" || arg == "-h") { usage(argv[0]); return 0; }
     }
 
+    if (cut.period == 0) {
+        std::cerr << "Error: --cut-period must be at least 1 second\n";
+        return 1;
+    }
     if (db_path.empty()) {
         std::cerr << "Error: --db PATH is required\n\n";
         usage(argv[0]);
@@ -65,7 +78,8 @@ int main(int argc, char* argv[]) {
             std::chrono::seconds(sync_interval),
             std::chrono::seconds(3600),
             std::filesystem::path(db_path) / "own",    // signed DailyAggregate chain
-            catalog_dir);                              // GET /catalog (records.md §8.7)
+            catalog_dir,                               // GET /catalog (records.md §8.7)
+            cut);                                      // the cut's rounds (sync.md §13)
 
         g_server = &server;
         std::signal(SIGINT,  on_signal);

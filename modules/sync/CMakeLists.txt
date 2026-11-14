@@ -10,6 +10,7 @@ add_library(sync
     src/merge_dialogue.cpp
     src/dialogue_channel.cpp
     src/snapshot_exchange.cpp
+    src/cut.cpp
 )
 
 target_include_directories(sync
@@ -35,6 +36,7 @@ add_executable(sync_tests
     tests/test_merge_dialogue.cpp
     tests/test_dialogue_channel.cpp
     tests/test_snapshot_exchange.cpp
+    tests/test_cut.cpp
 )
 
 # aggregator + httplib: only for the live-relay end-to-end test.

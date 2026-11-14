@@ -26,6 +26,7 @@ add_library(aggregator
     src/revocation_shelf.cpp
     src/finality.cpp
     src/notes_view.cpp
+    src/cut.cpp
 )
 
 target_include_directories(aggregator
@@ -33,8 +34,11 @@ target_include_directories(aggregator
     PRIVATE ${LMDB_INCLUDE_DIRS}
 )
 
+# sync: the cut's key, its window and the wire of its answers are one with
+# the reader's (sync.md §13).
 target_link_libraries(aggregator
     PUBLIC  blockchain
+            sync
     PRIVATE records
             httplib
             ${LMDB_LIBRARIES}
@@ -80,6 +84,7 @@ add_executable(aggregator_tests
     tests/test_revocation_shelf.cpp
     tests/test_finality.cpp
     tests/test_notes_view.cpp
+    tests/test_cut.cpp
 )
 
 target_link_libraries(aggregator_tests PRIVATE

@@ -1,6 +1,6 @@
 #include "sync/merge_dialogue.h"
 
-#include "wire_cbor.h"
+#include "sync/wire_cbor.h"
 
 #include <blockchain/errors.h>
 #include <blockchain/serializer.h>

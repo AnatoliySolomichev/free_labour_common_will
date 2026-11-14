@@ -186,6 +186,14 @@ public:
     // comes to the warehouse, not to add_block (blockchain.md §11.10). First write wins.
     void note_arrival(const Hash& block_hash);
 
+    // Closed rounds of the cut (sync.md §13.3): keyed be64(period)‖be64(epoch),
+    // the value as encode_cut writes it (cut.h). First write wins: a closed
+    // round is never rewritten. Throws: StorageError.
+    bool put_cut(uint64_t period, uint64_t epoch, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_cut(uint64_t period, uint64_t epoch) const;
+    // The last round of this period closed here, if any.
+    std::optional<uint64_t> last_cut_epoch(uint64_t period) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

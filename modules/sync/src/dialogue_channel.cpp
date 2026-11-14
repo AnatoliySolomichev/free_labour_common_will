@@ -1,6 +1,6 @@
 #include "sync/dialogue_channel.h"
 
-#include "wire_cbor.h"
+#include "sync/wire_cbor.h"
 
 #include <httplib.h>
 

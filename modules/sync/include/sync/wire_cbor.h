@@ -1,7 +1,8 @@
 #pragma once
 
 // Minimal deterministic-CBOR (RFC 8949 §4.2.1) helpers shared by the wire
-// codecs of this module (merge dialogue messages, relay envelopes).
+// codecs of this module (merge dialogue messages, relay envelopes, the cut's
+// answers) and by the aggregator that writes the cut's answers.
 // Decoding is strict: minimal-length heads only, exact sizes, no trailing
 // bytes — anything else throws SerializationError.
 
@@ -9,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace chainsync::wire {
@@ -68,6 +70,42 @@ struct CborReader {
 
     void expect_end() const {
         if (pos != len) throw blockchain::SerializationError("wire: trailing bytes");
+    }
+
+    // The next byte without taking it.
+    uint8_t peek() const {
+        if (pos >= len) throw blockchain::SerializationError("wire: truncated");
+        return data[pos];
+    }
+
+    // Steps over one whole item — of any type, nested to `depth` levels — and
+    // returns where it began: [begin, pos) is its encoding, for a decoder that
+    // takes a whole item (Serializer::decode_*). Definite lengths only.
+    size_t skip(int depth = 64) {
+        const size_t begin = pos;
+        if (depth <= 0) throw blockchain::SerializationError("wire: nested too deep");
+        const uint8_t major = static_cast<uint8_t>(peek() >> 5);
+        if (major == 7) {
+            const uint8_t ai = static_cast<uint8_t>(byte() & 0x1F);
+            const size_t extra = ai < 24 ? 0 : ai == 24 ? 1 : ai == 25 ? 2 : ai == 26 ? 4
+                               : ai == 27 ? 8 : SIZE_MAX;
+            if (extra == SIZE_MAX || extra > len - pos)
+                throw blockchain::SerializationError("wire: bad CBOR simple value");
+            pos += extra;
+            return begin;
+        }
+        const uint64_t n = head(major);
+        if (major == 2 || major == 3) {
+            if (n > len - pos) throw blockchain::SerializationError("wire: truncated string");
+            pos += static_cast<size_t>(n);
+        } else if (major == 4 || major == 5) {
+            const uint64_t items = major == 5 ? 2 * n : n;
+            if (items > len - pos) throw blockchain::SerializationError("wire: truncated container");
+            for (uint64_t i = 0; i < items; ++i) skip(depth - 1);
+        } else if (major == 6) {
+            skip(depth - 1);                       // a tag's item
+        }
+        return begin;
     }
 };
 

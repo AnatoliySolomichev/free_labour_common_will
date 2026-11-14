@@ -16,6 +16,8 @@
 #include "aggregator/notes_view.h"
 #include "blockchain/serializer.h"
 #include "blockchain/errors.h"
+#include <records/json.h>
+#include <sync/cut.h>
 #include <map>
 #include <set>
 #include <records/catalog.h>
@@ -333,6 +335,25 @@ struct AggregatorServer::Impl {
     httplib::Server svr;
 };
 
+// A closed round of the cut (sync.md §13.3), ready to answer from: its leaves,
+// its tree, and what each peer said of the same round.
+struct AggregatorServer::CutState {
+    struct Peer {
+        std::string                         url;
+        std::optional<blockchain::KeyedRec> root;    // none — no answer yet
+        bool                                told = false;  // a differing root was logged
+    };
+    Cut                   cut;
+    blockchain::KeyedTree tree;
+    std::mutex            m;                         // guards peers
+    std::vector<Peer>     peers;
+
+    CutState(Cut c, const std::vector<std::string>& urls)
+        : cut(std::move(c)), tree(cut_tree(cut)) {
+        for (const auto& u : urls) peers.push_back(Peer{u, std::nullopt, false});
+    }
+};
+
 // ── Constructor / Destructor ──────────────────────────────────────────────────
 
 AggregatorServer::AggregatorServer(AggregatorStorage& storage,
@@ -341,13 +362,15 @@ AggregatorServer::AggregatorServer(AggregatorStorage& storage,
                                    std::chrono::seconds sync_interval,
                                    std::chrono::seconds mailbox_ttl,
                                    std::filesystem::path own_chain_dir,
-                                   std::filesystem::path catalog_dir)
+                                   std::filesystem::path catalog_dir,
+                                   CutConfig cut)
     : storage_(storage)
     , port_(port)
     , peers_(std::move(peers))
     , sync_interval_(sync_interval)
     , mailbox_ttl_(mailbox_ttl)
     , catalog_dir_(std::move(catalog_dir))
+    , cut_(std::move(cut))
     , impl_(std::make_unique<Impl>())
 {
     if (!own_chain_dir.empty()) {
@@ -366,10 +389,289 @@ AggregatorServer::~AggregatorServer() {
     if (sync_thread_.joinable()) sync_thread_.join();
 }
 
+// ── The cut (sync.md §13) ────────────────────────────────────────────────────
+
+Timestamp AggregatorServer::cut_now() const {
+    return cut_.clock ? cut_.clock() : static_cast<Timestamp>(std::time(nullptr));
+}
+
+uint64_t AggregatorServer::cut_grace() const noexcept {
+    return cut_.grace ? cut_.grace : cut_.period / 8;
+}
+
+void AggregatorServer::sync_all_peers() {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    for (const auto& peer : peers_) {
+        if (!running_.load()) break;
+        try { sync_with_peer(peer); }
+        catch (...) {} // don't crash the loop on network errors
+    }
+    last_sync_done_ = cut_now();
+}
+
+void AggregatorServer::close_due_cuts() {
+    const uint64_t P = cut_.period, G = cut_grace();
+    const Timestamp now = cut_now();
+    if (P == 0 || now < 0 || static_cast<uint64_t>(now) < P + G) return;
+    // The last round whose time has come: (E+1)·P + G ≤ now.
+    const uint64_t e_max = (static_cast<uint64_t>(now) - G) / P - 1;
+    const auto     last  = storage_.last_cut_epoch(P);
+    uint64_t from = last ? *last + 1 : e_max;      // the first time: the last round only
+    if (e_max + 1 >= kCutBackfill && from + kCutBackfill <= e_max) from = e_max + 1 - kCutBackfill;
+    if (from > e_max) return;
+
+    // Before closing, a pass of sync with the peers after the round's time:
+    // what they took by then comes into the leaves too.
+    const Timestamp due = static_cast<Timestamp>((from + 1) * P + G);
+    if (!peers_.empty() && last_sync_done_.load() < due) sync_all_peers();
+
+    std::lock_guard<std::mutex> lock(cut_mutex_);
+    for (uint64_t e = from; e <= e_max; ++e) {
+        if (storage_.get_cut(P, e)) continue;       // closed already: by another request
+        Cut c = build_cut(storage_, keys_, P, e, cut_now());
+        if (!storage_.put_cut(P, e, encode_cut(c))) continue;
+        std::cout << "[aggregator] cut " << P << "/" << e << " closed: "
+                  << c.root.count << " chain(s), root " << to_hex(c.root.hash.bytes) << std::endl;
+        cuts_[e] = std::make_shared<CutState>(std::move(c), peers_);
+        while (cuts_.size() > kCutsKept) cuts_.erase(cuts_.begin());
+    }
+}
+
+std::shared_ptr<AggregatorServer::CutState> AggregatorServer::closed_cut(uint64_t epoch) {
+    std::lock_guard<std::mutex> lock(cut_mutex_);
+    if (const auto it = cuts_.find(epoch); it != cuts_.end()) return it->second;
+    const auto bytes = storage_.get_cut(cut_.period, epoch);
+    if (!bytes) return nullptr;
+    auto st = std::make_shared<CutState>(decode_cut(cut_.period, epoch, *bytes), peers_);
+    cuts_[epoch] = st;
+    while (cuts_.size() > kCutsKept) cuts_.erase(cuts_.begin());
+    return st;
+}
+
+// What each peer says of the rounds closed here: the root, compared with ours.
+// A differing root is logged; nothing is reopened, no foreign root taken —
+// what to do with a disagreement is open (blockchain.md §11.12).
+void AggregatorServer::ask_peers_about_cuts() {
+    std::vector<std::shared_ptr<CutState>> states;
+    {
+        std::lock_guard<std::mutex> lock(cut_mutex_);
+        for (const auto& [e, st] : cuts_) states.push_back(st);
+    }
+    for (const auto& st : states) {
+        for (std::size_t i = 0;; ++i) {
+            std::string url;
+            {
+                std::lock_guard<std::mutex> lock(st->m);
+                if (i >= st->peers.size()) break;
+                if (st->peers[i].root) continue;
+                url = st->peers[i].url;
+            }
+            httplib::Client cli(url);
+            cli.set_connection_timeout(2);
+            cli.set_read_timeout(5);
+            const auto res = cli.Get("/cut/" + std::to_string(st->cut.period) + "/" +
+                                     std::to_string(st->cut.epoch));
+            if (!res || res->status != 200) continue;  // not closed there yet: asked again later
+            std::optional<blockchain::KeyedRec> root;
+            try {
+                const auto v = records::json::Reader(res->body).read();
+                if (!v.is_object()) continue;
+                const auto* r = records::json::find(v.object, "root");
+                const auto* c = records::json::find(v.object, "count");
+                if (!r || !r->is_string() || !c || !c->is_number()) continue;
+                const auto h = hex_to_hash(r->string);
+                if (!h) continue;
+                root = blockchain::KeyedRec{*h, static_cast<uint64_t>(c->number)};
+            } catch (const std::exception&) { continue; }
+            std::lock_guard<std::mutex> lock(st->m);
+            auto& peer = st->peers[i];
+            peer.root = root;
+            if (*root != st->cut.root && !peer.told) {
+                peer.told = true;
+                std::cerr << "[aggregator] cut " << st->cut.period << "/" << st->cut.epoch
+                          << ": peer " << url << " has root " << to_hex(root->hash.bytes)
+                          << " (" << root->count << " chain(s)), ours "
+                          << to_hex(st->cut.root.hash.bytes) << " (" << st->cut.root.count
+                          << ")\n";
+            }
+        }
+    }
+}
+
+namespace {
+
+std::string window_json(uint64_t period, uint64_t epoch) {
+    Timestamp from = 0, to = 0;
+    if (!chainsync::cut_window({period, epoch}, from, to)) return "null";
+    return "[" + std::to_string(from) + "," + std::to_string(to) + "]";
+}
+
+bool parse_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || s.size() > 20 ||
+        !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return false;
+    try { out = std::stoull(s); } catch (...) { return false; }
+    return true;
+}
+
+void json_error(httplib::Response& res, int status, const std::string& why,
+                const std::string& more = "") {
+    res.status = status;
+    res.set_content("{\"error\":\"" + why + "\"" + more + "}", "application/json");
+}
+
+void cbor_body(httplib::Response& res, const std::vector<uint8_t>& bytes) {
+    res.set_content(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                    "application/cbor");
+}
+
+} // namespace
+
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 void AggregatorServer::setup_routes() {
     auto& svr = impl_->svr;
+
+    // ── The cut (sync.md §13.4) ───────────────────────────────────────────────
+    // A round closes by the aggregator's clock, (E+1)·P + G; a request after
+    // that time closes it, as the sync loop does. Nothing here is signed: the
+    // reader checks its path, the summary's signature, and samples.
+    const auto cut_info = [this](CutState& st) {
+        std::string peers = "[";
+        {
+            std::lock_guard<std::mutex> lock(st.m);
+            for (std::size_t i = 0; i < st.peers.size(); ++i) {
+                const auto& p = st.peers[i];
+                peers += std::string(i ? "," : "") + "{\"url\":\"" + p.url + "\",\"root\":" +
+                         (p.root ? "\"" + to_hex(p.root->hash.bytes) + "\"" : std::string("null")) +
+                         ",\"count\":" + (p.root ? std::to_string(p.root->count) : std::string("null")) +
+                         ",\"same\":" + (p.root && *p.root == st.cut.root ? "true" : "false") + "}";
+            }
+        }
+        peers += "]";
+        return "{\"period\":" + std::to_string(st.cut.period) +
+               ",\"epoch\":" + std::to_string(st.cut.epoch) +
+               ",\"root\":\"" + to_hex(st.cut.root.hash.bytes) + "\"" +
+               ",\"count\":" + std::to_string(st.cut.root.count) +
+               ",\"closed_at\":" + std::to_string(st.cut.closed_at) +
+               ",\"window\":" + window_json(st.cut.period, st.cut.epoch) +
+               ",\"peers\":" + peers;
+    };
+    // The round of a request, or an answer why there is none (404).
+    const auto cut_of = [this](const httplib::Request& req, httplib::Response& res)
+        -> std::shared_ptr<CutState> {
+        close_due_cuts();
+        uint64_t P = 0, E = 0;
+        if (!parse_u64(req.path_params.at("p"), P) || !parse_u64(req.path_params.at("e"), E)) {
+            json_error(res, 400, "period and round are numbers");
+            return nullptr;
+        }
+        if (P != cut_.period) {
+            json_error(res, 404, "this aggregator cuts by a period of " +
+                                 std::to_string(cut_.period) + " s");
+            return nullptr;
+        }
+        auto st = closed_cut(E);
+        if (!st) {
+            const uint64_t closes = (E + 1) * P + cut_grace();
+            json_error(res, 404, "round " + std::to_string(E) + " is not closed here",
+                       ",\"closes_at\":" + std::to_string(closes));
+        }
+        return st;
+    };
+
+    svr.Get("/cut/latest", [this, cut_info](const httplib::Request&, httplib::Response& res) {
+        close_due_cuts();
+        const uint64_t  P    = cut_.period;
+        const Timestamp now  = cut_now();
+        const uint64_t  open = chainsync::cut_epoch_of(now, P);
+        const std::string open_json =
+            "\"open\":{\"epoch\":" + std::to_string(open) + ",\"count\":" +
+            std::to_string(build_cut(storage_, keys_, P, open, now).leaves.size()) +
+            ",\"window\":" + window_json(P, open) + "}";
+        const auto last = storage_.last_cut_epoch(P);
+        const auto st   = last ? closed_cut(*last) : nullptr;
+        if (!st) {
+            json_error(res, 404, "no round closed here yet",
+                       ",\"period\":" + std::to_string(P) + "," + open_json);
+            return;
+        }
+        res.set_content(cut_info(*st) + "," + open_json + "}", "application/json");
+    });
+
+    svr.Get("/cut/:p/:e", [cut_of, cut_info](const httplib::Request& req, httplib::Response& res) {
+        if (const auto st = cut_of(req, res)) res.set_content(cut_info(*st) + "}", "application/json");
+    });
+
+    svr.Get("/cut/:p/:e/path/:chain", [this, cut_of](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        const auto st = cut_of(req, res);
+        if (!st) return;
+        const auto ch = hex_to_hash(req.path_params.at("chain"));
+        if (!ch) { json_error(res, 400, "a chain is 64 hex digits"); return; }
+        UserId chain{};
+        chain.bytes = ch->bytes;
+        const Hash key = cut_key(chain);
+        const std::vector<uint8_t> k(key.bytes.begin(), key.bytes.end());
+        if (auto proof = st->tree.prove(k)) {
+            const auto leaf = std::lower_bound(
+                st->cut.leaves.begin(), st->cut.leaves.end(), key,
+                [](const CutLeaf& l, const Hash& h) { return l.key.bytes < h.bytes; });
+            const auto block = storage_.get_block_by_hash(leaf->summary);
+            if (!block) { json_error(res, 500, "the leaf's summary is missing here"); return; }
+            cbor_body(res, chainsync::encode_path_answer(chainsync::CutPath{*block, std::move(*proof)}));
+        } else {
+            cbor_body(res, chainsync::encode_path_answer(st->tree.prove_absent(k)));
+        }
+    });
+
+    svr.Get("/cut/:p/:e/at/:index", [this, cut_of](const httplib::Request& req,
+                                                    httplib::Response& res) {
+        const auto st = cut_of(req, res);
+        if (!st) return;
+        uint64_t index = 0;
+        if (!parse_u64(req.path_params.at("index"), index)) {
+            json_error(res, 400, "a place is a number");
+            return;
+        }
+        if (index >= st->tree.size()) {
+            json_error(res, 404, "the round has " + std::to_string(st->tree.size()) + " place(s)");
+            return;
+        }
+        auto [entry, proof] = st->tree.at(index);
+        const auto block = storage_.get_block_by_hash(entry.value);
+        if (!block) { json_error(res, 500, "the leaf's summary is missing here"); return; }
+        cbor_body(res, chainsync::encode_at_answer(chainsync::CutPath{*block, std::move(proof)}));
+    });
+
+    const auto cut_node = [cut_of](const httplib::Request& req, httplib::Response& res,
+                                   const std::string& bits) {
+        const auto st = cut_of(req, res);
+        if (!st) return;
+        if (bits.size() > 256 ||
+            !std::all_of(bits.begin(), bits.end(), [](char c) { return c == '0' || c == '1'; })) {
+            json_error(res, 400, "a prefix is up to 256 digits 0 and 1");
+            return;
+        }
+        std::vector<bool> prefix;
+        for (char c : bits) prefix.push_back(c == '1');
+        chainsync::NodeAnswer a;
+        a.node = st->tree.node(prefix);
+        if (prefix.size() < 256) {
+            prefix.push_back(false);
+            a.left = st->tree.node(prefix);
+            prefix.back() = true;
+            a.right = st->tree.node(prefix);
+        }
+        cbor_body(res, chainsync::encode_node_answer(a));
+    };
+    svr.Get("/cut/:p/:e/node", [cut_node](const httplib::Request& req, httplib::Response& res) {
+        cut_node(req, res, "");
+    });
+    svr.Get("/cut/:p/:e/node/:bits", [cut_node](const httplib::Request& req,
+                                                 httplib::Response& res) {
+        cut_node(req, res, req.path_params.at("bits"));
+    });
 
     // ── POST /blocks ──────────────────────────────────────────────────────────
     // Body: raw CBOR-encoded Block. Taken only when signed by its own branch
@@ -2845,14 +3147,18 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
 
 void AggregatorServer::sync_loop() {
     while (running_.load()) {
-        for (const auto& peer : peers_) {
-            if (!running_.load()) break;
-            try { sync_with_peer(peer); }
-            catch (...) {} // don't crash the loop on network errors
+        if (!peers_.empty()) sync_all_peers();
+        // The cut: rounds whose time has come close, and the peers are asked
+        // for their roots of them (sync.md §13.3).
+        try {
+            close_due_cuts();
+            if (!peers_.empty()) ask_peers_about_cuts();
+        } catch (const std::exception& e) {
+            std::cerr << "[aggregator] cut: " << e.what() << "\n";
         }
         // Sleep in small increments so stop() is responsive.
-        for (int i = 0; i < static_cast<int>(sync_interval_.count()) && running_.load(); ++i)
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+        for (int i = 0; i < static_cast<int>(sync_interval_.count()) * 10 && running_.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
@@ -2860,8 +3166,8 @@ void AggregatorServer::sync_loop() {
 
 void AggregatorServer::run() {
     running_ = true;
-    if (!peers_.empty())
-        sync_thread_ = std::thread(&AggregatorServer::sync_loop, this);
+    // The loop runs without peers too: it closes the cut's rounds on time.
+    sync_thread_ = std::thread(&AggregatorServer::sync_loop, this);
 
     std::cout << "[aggregator] listening on port " << port_
               << "  blocks=" << storage_.block_count()
