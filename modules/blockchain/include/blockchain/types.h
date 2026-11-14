@@ -72,6 +72,8 @@ enum class BlockType : uint8_t {
     BIRTH,        // a node is born: in its parent's branch (blockchain.md §11.2)
     KEY_REPLACEMENT,  // the branch takes the key an ancestor's revocation assigned,
                       // right after the owner's line (blockchain.md §6.7 rule 9)
+    SUMMARY,          // the person's summary: one hash over the tips of all the
+                      // chain's branches (blockchain.md §5.6)
 };
 
 // ── Free tree utilities ───────────────────────────────────────────────────────
@@ -179,6 +181,19 @@ struct Node {
     }
 };
 
+// ── Keyed tree node (blockchain.md §5.5) ──────────────────────────────────────
+
+// A node of the keyed tree: hash and the number of leaves under it. Lives here
+// rather than in keyed_tree.h: block payloads carry it (SummaryPayload, SeenCut).
+struct KeyedRec {
+    Hash     hash{};      // zero for the empty node
+    uint64_t count = 0;
+
+    bool empty() const noexcept { return count == 0; }
+    bool operator==(const KeyedRec& o) const noexcept;
+    bool operator!=(const KeyedRec& o) const noexcept { return !(*this == o); }
+};
+
 // ── Block ─────────────────────────────────────────────────────────────────────
 
 struct Block {
@@ -202,6 +217,53 @@ struct MergePayload {
     // blockchain.md §11.12): old blocks still carry it, it is read and dropped.
     Hash         merkle_root;      // hierarchical Merkle root over the participant set
     uint32_t     validated_depth;  // self-declared full-validation depth (blockchain.md §6.5.5)
+};
+
+// ── The person's summary (blockchain.md §5.6) ─────────────────────────────────
+
+// The state of one branch of the chain: its last block and the Merkle root
+// over all its blocks, MerkleTree::root over MerkleTree::leaf_hash of
+// ExternalRef{address of block i, hash of block i} for i = 0 … tip_index.
+struct BranchState {
+    NodeIndex  node      = 0;
+    BlockIndex tip_index = 0;
+    Hash       tip_hash;
+    Hash       blocks_root;
+
+    bool operator==(const BranchState& o) const noexcept {
+        return node == o.node && tip_index == o.tip_index && tip_hash == o.tip_hash &&
+               blocks_root == o.blocks_root;
+    }
+    bool operator!=(const BranchState& o) const noexcept { return !(*this == o); }
+};
+
+// A confirmation of a cut's round (filled by the cut, blockchain.md §11.12).
+struct SeenCut {
+    uint64_t period = 0;      // length of the period, seconds
+    uint64_t epoch  = 0;      // number of the round
+    KeyedRec root;            // the round's root: hash and number of chains
+
+    bool operator==(const SeenCut& o) const noexcept {
+        return period == o.period && epoch == o.epoch && root == o.root;
+    }
+};
+
+// A previous summary of the same branch: its number and hash.
+struct SummaryRef {
+    BlockIndex index = 0;
+    Hash       hash;
+
+    bool operator==(const SummaryRef& o) const noexcept {
+        return index == o.index && hash == o.hash;
+    }
+};
+
+// The payload of a SUMMARY block: the root of the person's tree over the
+// states of the chain's branches — hash and number of branches — and the links.
+struct SummaryPayload {
+    KeyedRec                  state;
+    std::optional<SummaryRef> prev_summary;
+    std::optional<SeenCut>    seen_cut;
 };
 
 // A node's birth (blockchain.md §11.2): who is born and with which keys.

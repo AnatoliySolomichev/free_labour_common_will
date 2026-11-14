@@ -226,6 +226,49 @@ void enc_keyed_recs(Buf& out, const std::vector<KeyedRec>& recs) {
     for (const auto& r : recs) enc_keyed_rec(out, r);
 }
 
+// The person's summary (blockchain.md §5.6).
+void enc_summary_payload(Buf& out, const SummaryPayload& p) {
+    if (p.state.count == 0 && p.state.hash != Hash::zero())
+        throw SerializationError("SummaryPayload: an empty tree has the zero hash");
+    w_map(out, 2 + (p.prev_summary ? 1 : 0) + (p.seen_cut ? 1 : 0));
+    w_uint(out, 0); w_fixed(out, p.state.hash.bytes);
+    w_uint(out, 1); w_uint(out, p.state.count);
+    if (p.prev_summary) {
+        w_uint(out, 2);
+        w_arr(out, 2);
+        w_uint(out, p.prev_summary->index);
+        w_fixed(out, p.prev_summary->hash.bytes);
+    }
+    if (p.seen_cut) {
+        const SeenCut& c = *p.seen_cut;
+        if (c.period == 0) throw SerializationError("SeenCut: a period of zero seconds");
+        if (c.root.count == 0 && c.root.hash != Hash::zero())
+            throw SerializationError("SeenCut: an empty round has the zero hash");
+        w_uint(out, 3);
+        w_arr(out, 4);
+        w_uint(out, c.period);
+        w_uint(out, c.epoch);
+        w_fixed(out, c.root.hash.bytes);
+        w_uint(out, c.root.count);
+    }
+}
+
+void enc_branch_state(Buf& out, const BranchState& s) {
+    w_arr(out, 4);
+    w_uint(out, s.node);
+    w_uint(out, s.tip_index);
+    w_fixed(out, s.tip_hash.bytes);
+    w_fixed(out, s.blocks_root.bytes);
+}
+
+void enc_manifest(Buf& out, const std::vector<BranchState>& m) {
+    for (std::size_t i = 1; i < m.size(); ++i)
+        if (m[i - 1].node >= m[i].node)
+            throw SerializationError("manifest: the states go by ascending node, once each");
+    w_arr(out, m.size());
+    for (const auto& s : m) enc_branch_state(out, s);
+}
+
 // ── CBOR reader ───────────────────────────────────────────────────────────────
 
 class CborReader {
@@ -558,6 +601,74 @@ std::vector<KeyedRec> dec_keyed_recs(CborReader& r) {
     return out;
 }
 
+uint32_t r_u32(CborReader& r, const char* what) {
+    const uint64_t v = r.r_uint();
+    if (v > 0xFFFF'FFFFu) throw SerializationError(std::string(what) + ": does not fit 32 bits");
+    return static_cast<uint32_t>(v);
+}
+
+SummaryPayload dec_summary_payload(CborReader& r) {
+    const uint64_t n = r.r_map();
+    if (n < 2 || n > 4) throw SerializationError("SummaryPayload: expected 2 to 4 fields");
+    SummaryPayload p{};
+    expect_key(r, 0); r.r_fixed(p.state.hash.bytes);
+    expect_key(r, 1); p.state.count = r.r_uint();
+    if (p.state.count == 0 && p.state.hash != Hash::zero())
+        throw SerializationError("SummaryPayload: an empty tree has the zero hash");
+    uint64_t prev_key = 1;
+    for (uint64_t i = 2; i < n; ++i) {
+        const uint64_t key = r.r_uint();
+        if (key <= prev_key)
+            throw SerializationError("CBOR: unexpected map key (non-canonical or wrong schema)");
+        prev_key = key;
+        if (key == 2) {
+            if (r.r_arr() != 2) throw SerializationError("SummaryPayload: prev_summary is [index, hash]");
+            SummaryRef ref{};
+            ref.index = r_u32(r, "prev_summary");
+            r.r_fixed(ref.hash.bytes);
+            p.prev_summary = ref;
+        } else if (key == 3) {
+            if (r.r_arr() != 4)
+                throw SerializationError("SummaryPayload: seen_cut is [period, epoch, root, count]");
+            SeenCut c{};
+            c.period = r.r_uint();
+            c.epoch  = r.r_uint();
+            r.r_fixed(c.root.hash.bytes);
+            c.root.count = r.r_uint();
+            if (c.period == 0) throw SerializationError("SeenCut: a period of zero seconds");
+            if (c.root.count == 0 && c.root.hash != Hash::zero())
+                throw SerializationError("SeenCut: an empty round has the zero hash");
+            p.seen_cut = c;
+        } else {
+            throw SerializationError("SummaryPayload: unknown field");
+        }
+    }
+    return p;
+}
+
+BranchState dec_branch_state(CborReader& r) {
+    if (r.r_arr() != 4)
+        throw SerializationError("BranchState: expected [node, tip_index, tip_hash, blocks_root]");
+    BranchState s{};
+    s.node      = r_u32(r, "BranchState node");
+    s.tip_index = r_u32(r, "BranchState tip_index");
+    r.r_fixed(s.tip_hash.bytes);
+    r.r_fixed(s.blocks_root.bytes);
+    return s;
+}
+
+std::vector<BranchState> dec_manifest(CborReader& r) {
+    const uint64_t n = r.r_arr();
+    std::vector<BranchState> out;
+    out.reserve(static_cast<size_t>(std::min<uint64_t>(n, 4096)));
+    for (uint64_t i = 0; i < n; ++i) {
+        out.push_back(dec_branch_state(r));
+        if (i > 0 && out[i - 1].node >= out[i].node)
+            throw SerializationError("manifest: the states go by ascending node, once each");
+    }
+    return out;
+}
+
 } // namespace (anonymous)
 
 // ── Public Serializer methods ─────────────────────────────────────────────────
@@ -697,6 +808,57 @@ KeyedRec Serializer::decode_keyed_rec(const uint8_t* data, size_t len) {
 KeyedProof Serializer::decode_keyed_proof(const uint8_t* data, size_t len) {
     CborReader r(data, len);
     KeyedProof p{dec_keyed_recs(r)};
+    r.expect_end();
+    return p;
+}
+
+std::vector<uint8_t> Serializer::encode(const SummaryPayload& payload) {
+    Buf out; enc_summary_payload(out, payload); return out;
+}
+
+std::vector<uint8_t> Serializer::encode(const BranchState& state) {
+    Buf out; enc_branch_state(out, state); return out;
+}
+
+std::vector<uint8_t> Serializer::encode_manifest(const std::vector<BranchState>& manifest) {
+    Buf out; enc_manifest(out, manifest); return out;
+}
+
+std::vector<uint8_t> Serializer::encode(const SummaryProof& proof) {
+    Buf out;
+    w_arr(out, 2);
+    enc_branch_state(out, proof.branch);
+    enc_keyed_recs(out, proof.path.siblings);
+    return out;
+}
+
+SummaryPayload Serializer::decode_summary_payload(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    SummaryPayload p = dec_summary_payload(r);
+    r.expect_end();
+    return p;
+}
+
+BranchState Serializer::decode_branch_state(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    BranchState s = dec_branch_state(r);
+    r.expect_end();
+    return s;
+}
+
+std::vector<BranchState> Serializer::decode_manifest(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    auto m = dec_manifest(r);
+    r.expect_end();
+    return m;
+}
+
+SummaryProof Serializer::decode_summary_proof(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    if (r.r_arr() != 2) throw SerializationError("SummaryProof: expected [state, path]");
+    SummaryProof p{};
+    p.branch         = dec_branch_state(r);
+    p.path.siblings  = dec_keyed_recs(r);
     r.expect_end();
     return p;
 }

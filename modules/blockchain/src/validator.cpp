@@ -17,6 +17,37 @@ bool block_signed_by(const Block& block, const PublicKey& key) {
 
 Validator::Validator(const IStorage& storage) : storage_(storage) {}
 
+namespace {
+
+// The structure of a summary (blockchain.md §5.6, rule 1): its payload reads,
+// and it names the branch's last summary before it — exactly that one — or,
+// when there was none, nothing.
+void check_summary_link(const Block& b, const std::optional<SummaryRef>& last) {
+    const std::string at = "summary #" + std::to_string(b.address.block_index) + ": ";
+    SummaryPayload p;
+    try {
+        p = Serializer::decode_summary_payload(b.payload.data(), b.payload.size());
+    } catch (const SerializationError& e) {
+        throw ChainIntegrityError(at + e.what());
+    }
+    if (!last.has_value()) {
+        if (p.prev_summary.has_value())
+            throw ChainIntegrityError(at + "names a previous summary, and the branch has none "
+                                      "before it (blockchain.md §5.6)");
+        return;
+    }
+    if (!p.prev_summary.has_value())
+        throw ChainIntegrityError(at + "does not name the branch's previous summary #" +
+                                  std::to_string(last->index) + " (blockchain.md §5.6)");
+    if (!(*p.prev_summary == *last))
+        throw ChainIntegrityError(at + "names #" + std::to_string(p.prev_summary->index) +
+                                  " as the previous summary, and the branch's last one before "
+                                  "it is #" + std::to_string(last->index) +
+                                  " (blockchain.md §5.6)");
+}
+
+} // namespace (anonymous)
+
 void Validator::validate_node(const Node& node, const UserId& user_id) const {
     if (node.index == 0) {
         // The root: its own record, signed by itself (blockchain.md §6.1).
@@ -88,6 +119,7 @@ void Validator::validate_branch(const UserId& user_id, NodeIndex leaf_index) con
     // Block #0 grows from the node's birth (the root's own record) (blockchain.md §5.3).
     Hash prev_hash    = branch_origin(leaf);
     Timestamp prev_ts = std::numeric_limits<Timestamp>::min();
+    std::optional<SummaryRef> last_summary;
 
     for (BlockIndex i = 0; i <= *tip_opt; ++i) {
         Block b = storage_.get_block({user_id, leaf_index, i});
@@ -99,9 +131,11 @@ void Validator::validate_branch(const UserId& user_id, NodeIndex leaf_index) con
                                  "(blockchain.md §6.7 rule 9)");
         if (b.timestamp_claimed < prev_ts)
             throw TimestampError("block timestamp is not monotonically non-decreasing");
+        if (b.type == BlockType::SUMMARY) check_summary_link(b, last_summary);
 
         prev_hash = Crypto::hash_block(b);
         prev_ts   = b.timestamp_claimed;
+        if (b.type == BlockType::SUMMARY) last_summary = SummaryRef{i, prev_hash};
     }
 }
 
@@ -302,6 +336,15 @@ void Validator::check_continuation(const UserId& user_id, NodeIndex node_index,
         if (!birth) throw BlockNotFoundError(at);
         prev_ts = birth->timestamp_claimed;
     }
+    // The last summary the stored copy holds: the first new one names it.
+    std::optional<SummaryRef> last_summary;
+    if (tip.has_value())
+        for (BlockIndex i = *tip + 1; i-- > 0;) {
+            const Block s = storage_.get_block({user_id, node_index, i});
+            if (s.type != BlockType::SUMMARY) continue;
+            last_summary = SummaryRef{i, Crypto::hash_block(s)};
+            break;
+        }
     for (const Block& b : more) {
         if (!(b.address.user_id == user_id) || b.address.node_index != node_index ||
             b.address.block_index != next)
@@ -316,8 +359,10 @@ void Validator::check_continuation(const UserId& user_id, NodeIndex node_index,
             throw TimestampError(next == 0
                 ? "branch begins before its birth (blockchain.md §11.2)"
                 : "block timestamp is not monotonically non-decreasing");
+        if (b.type == BlockType::SUMMARY) check_summary_link(b, last_summary);
         prev    = Crypto::hash_block(b);
         prev_ts = b.timestamp_claimed;
+        if (b.type == BlockType::SUMMARY) last_summary = SummaryRef{next, prev};
         ++next;
     }
     // Signatures follow the key epochs (rules 3, 9), as in validate_branch: the

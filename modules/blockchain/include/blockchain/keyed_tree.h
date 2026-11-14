@@ -25,15 +25,7 @@ namespace blockchain {
 // Used by the person's summary (key — the node number, 32 bits) and by the cut
 // (key — the hash of the chain's root key, 256 bits).
 
-// A node: hash and the number of leaves under it.
-struct KeyedRec {
-    Hash     hash{};      // zero for the empty node
-    uint64_t count = 0;
-
-    bool empty() const noexcept { return count == 0; }
-    bool operator==(const KeyedRec& o) const noexcept;
-    bool operator!=(const KeyedRec& o) const noexcept { return !(*this == o); }
-};
+// A node — KeyedRec: hash and the number of leaves under it (types.h).
 
 // An entry: a key of key_bits / 8 bytes and a 32-byte value.
 struct KeyedEntry {

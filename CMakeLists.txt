@@ -82,6 +82,17 @@ if(TEST_E2E)
     set_tests_properties(e2e_keys_demo PROPERTIES
         DEPENDS "bc;aggregator_server" TIMEOUT 180)
 
+    # The person's summary (blockchain.md §5.6, blockchain.md §6.8): one hash
+    # over the tips of all branches, proofs per branch, the summary before a
+    # merge and --no-summary. Own port, like the other walkthroughs.
+    add_test(
+        NAME e2e_summary_demo
+        COMMAND ${CMAKE_COMMAND} -E env BUILD=${CMAKE_BINARY_DIR} PORT=19392
+                bash ${CMAKE_SOURCE_DIR}/docs/pilot/summary-demo.sh
+    )
+    set_tests_properties(e2e_summary_demo PROPERTIES
+        DEPENDS "bc;aggregator_server" TIMEOUT 180)
+
     # Browser extension (docs/extension.md): the native messaging host protocol,
     # and — when Node.js and Playwright are installed — the real Chromium; with
     # Firefox and geckodriver, the real Firefox with bc.xpi installed unsigned.

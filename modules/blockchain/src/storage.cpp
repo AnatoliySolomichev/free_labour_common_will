@@ -54,6 +54,7 @@ struct LmdbStorage::Impl {
     MDB_dbi  dbi_revocations = 0;
     MDB_dbi  dbi_ext_beside  = 0;   // address(40)‖seq(8) → CBOR(Block): forks of other chains
     MDB_dbi  dbi_node_beside = 0;   // node key(36)‖seq(8) → CBOR(Node): other births at a place
+    MDB_dbi  dbi_summaries   = 0;   // address(40) → CBOR(manifest) of the summary there
 };
 
 // ── Transaction ───────────────────────────────────────────────────────────────
@@ -94,7 +95,8 @@ LmdbStorage::LmdbStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "snapshots", MDB_CREATE, &impl_->dbi_snapshots)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "revocations", MDB_CREATE, &impl_->dbi_revocations)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "external_beside", MDB_CREATE, &impl_->dbi_ext_beside)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "nodes_beside", MDB_CREATE, &impl_->dbi_node_beside)) != MDB_SUCCESS) {
+        (rc = mdb_dbi_open(txn, "nodes_beside", MDB_CREATE, &impl_->dbi_node_beside)) != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "summaries", MDB_CREATE, &impl_->dbi_summaries)) != MDB_SUCCESS) {
         mdb_txn_abort(txn);
         throw StorageError(std::string("mdb_dbi_open: ") + mdb_strerror(rc));
     }
@@ -692,6 +694,40 @@ std::optional<MergeSnapshot> LmdbStorage::get_snapshot(
             static_cast<const uint8_t*>(mv.mv_data), mv.mv_size);
         mdb_txn_abort(txn);
         return s;
+    } catch (...) { mdb_txn_abort(txn); throw; }
+}
+
+// ── Summary manifests ─────────────────────────────────────────────────────────
+
+void LmdbStorage::put_summary_manifest(const BlockAddress& summary_at,
+                                       const std::vector<BranchState>& manifest) {
+    auto k = block_key(summary_at);
+    auto v = Serializer::encode_manifest(manifest);
+    MDB_val mk{k.size(), k.data()};
+    MDB_val mv{v.size(), v.data()};
+
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, 0, &txn), "put_summary_manifest: begin");
+    int rc = mdb_put(txn, impl_->dbi_summaries, &mk, &mv, 0);
+    if (rc != MDB_SUCCESS) { mdb_txn_abort(txn); lcheck(rc, "put_summary_manifest: mdb_put"); }
+    lcheck(mdb_txn_commit(txn), "put_summary_manifest: commit");
+}
+
+std::optional<std::vector<BranchState>> LmdbStorage::get_summary_manifest(
+    const BlockAddress& summary_at) const {
+    auto k = block_key(summary_at);
+    MDB_val mk{k.size(), k.data()};
+    MDB_val mv{};
+
+    MDB_txn* txn;
+    lcheck(mdb_txn_begin(impl_->env, nullptr, MDB_RDONLY, &txn), "get_summary_manifest: begin");
+    int rc = mdb_get(txn, impl_->dbi_summaries, &mk, &mv);
+    if (rc == MDB_NOTFOUND) { mdb_txn_abort(txn); return std::nullopt; }
+    if (rc != MDB_SUCCESS)  { mdb_txn_abort(txn); lcheck(rc, "get_summary_manifest: mdb_get"); }
+    try {
+        auto m = Serializer::decode_manifest(static_cast<const uint8_t*>(mv.mv_data), mv.mv_size);
+        mdb_txn_abort(txn);
+        return m;
     } catch (...) { mdb_txn_abort(txn); throw; }
 }
 

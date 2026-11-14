@@ -250,6 +250,112 @@ Block Blockchain::rotate_key(
     return b;
 }
 
+// ── The person's summary (blockchain.md §5.6) ─────────────────────────────────
+
+std::vector<BranchState> Blockchain::branch_states(const UserId& user_id, NodeIndex vertex,
+                                                   BlockIndex before) const {
+    (void)storage_.get_node(user_id, vertex);              // NodeNotFoundError
+    std::vector<NodeIndex> nodes;
+    storage_.for_each_node([&](const UserId& chain, const Node& n) {
+        if (chain == user_id) nodes.push_back(n.index);
+        return true;
+    });
+    std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+
+    std::vector<BranchState> out;
+    for (const NodeIndex node : nodes) {
+        std::optional<BlockIndex> tip = storage_.branch_tip_index(user_id, node);
+        if (node == vertex) {
+            if (before == 0) continue;                      // the summary is its block #0
+            tip = before - 1;                               // as it stood before the summary
+        }
+        if (!tip.has_value()) continue;                     // no block — no branch
+        std::vector<Block> blocks;
+        blocks.reserve(static_cast<std::size_t>(*tip) + 1);
+        for (BlockIndex i = 0; i <= *tip; ++i) blocks.push_back(storage_.get_block({user_id, node, i}));
+        BranchState s{};
+        s.node        = node;
+        s.tip_index   = *tip;
+        s.tip_hash    = Crypto::hash_block(blocks.back());
+        s.blocks_root = Summary::blocks_root(blocks);
+        out.push_back(s);
+    }
+    return out;
+}
+
+Block Blockchain::write_summary(const UserId& user_id, NodeIndex vertex,
+                                const KeyPair& working_keypair, Timestamp timestamp,
+                                std::optional<SeenCut> seen_cut) {
+    if (!is_valid_node(vertex))
+        throw InvalidArgumentError("write_summary: invalid node index (depth > 31)");
+    ensure_branch_writable(user_id, vertex, working_keypair.pub);
+
+    const auto       tip  = storage_.branch_tip_index(user_id, vertex);
+    const BlockIndex idx  = tip.has_value() ? *tip + 1 : 0;
+    const Hash       prev = branch_tip_hash(user_id, vertex);
+    const std::vector<BranchState> manifest = branch_states(user_id, vertex, idx);
+
+    SummaryPayload p{};
+    p.state = Summary::state_of(manifest);
+    if (const auto last = last_summary(user_id, vertex))
+        p.prev_summary = SummaryRef{last->address.block_index, Crypto::hash_block(*last)};
+    p.seen_cut = seen_cut;
+
+    // Time only goes forward in a branch (blockchain.md §9.4): the summary is
+    // not dated before the block it follows, nor before the branch's birth. A
+    // branch from the future writes its summary in the future too — and waits.
+    Timestamp ts = timestamp;
+    if (tip.has_value()) {
+        ts = std::max(ts, storage_.get_block({user_id, vertex, *tip}).timestamp_claimed);
+    } else if (vertex != 0) {
+        const Node         n = storage_.get_node(user_id, vertex);
+        const BlockAddress at{user_id, (vertex - 1) / 2, n.birth.index};
+        if (storage_.has_block(at)) ts = std::max(ts, storage_.get_block(at).timestamp_claimed);
+    }
+
+    Block b = build_signed_block({user_id, vertex, idx}, prev, ts, BlockType::SUMMARY,
+                                 Serializer::encode(p), working_keypair.sec);
+    storage_.put_block(b);
+    storage_.put_summary_manifest(b.address, manifest);
+    return b;
+}
+
+std::optional<Block> Blockchain::last_summary(const UserId& user_id, NodeIndex vertex) const {
+    const auto tip = storage_.branch_tip_index(user_id, vertex);
+    if (!tip.has_value()) return std::nullopt;
+    for (BlockIndex i = *tip + 1; i-- > 0;) {
+        Block b = storage_.get_block({user_id, vertex, i});
+        if (b.type == BlockType::SUMMARY) return b;
+    }
+    return std::nullopt;
+}
+
+SummaryProof Blockchain::prove_branch(const BlockAddress& summary_at, NodeIndex node) const {
+    const Block b = storage_.get_block(summary_at);
+    if (b.type != BlockType::SUMMARY)
+        throw InvalidArgumentError("prove_branch: block #" + std::to_string(summary_at.block_index) +
+                                   " is not a summary");
+    const auto manifest = storage_.get_summary_manifest(summary_at);
+    if (!manifest.has_value()) throw BlockNotFoundError(summary_at);
+    const auto it = std::find_if(manifest->begin(), manifest->end(),
+                                 [&](const BranchState& s) { return s.node == node; });
+    if (it == manifest->end())
+        throw InvalidArgumentError("prove_branch: branch " + std::to_string(node) +
+                                   " is not in this summary");
+
+    std::vector<KeyedEntry> entries;
+    entries.reserve(manifest->size());
+    for (const auto& s : *manifest) entries.push_back(Summary::branch_entry(s));
+    const KeyedTree tree(std::move(entries), Summary::kKeyBits);
+    const SummaryPayload p = Serializer::decode_summary_payload(b.payload.data(), b.payload.size());
+    if (tree.root() != p.state)
+        throw ChainIntegrityError("prove_branch: the manifest kept here does not give the "
+                                  "summary's root");
+    auto path = tree.prove(Summary::branch_entry(*it).key);
+    return SummaryProof{*it, std::move(*path)};
+}
+
 PublicKey Blockchain::effective_working_pubkey(const UserId& user_id,
                                                NodeIndex node_index) const {
     // Rotations and replacement blocks alike (blockchain.md §6.6, blockchain.md §6.7 rule 9).

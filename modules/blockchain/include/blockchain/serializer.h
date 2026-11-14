@@ -6,6 +6,7 @@
 #include "revocation.h"
 #include "key_path.h"
 #include "keyed_tree.h"
+#include "summary.h"
 #include <cstdint>
 #include <vector>
 
@@ -38,6 +39,15 @@ public:
     static std::vector<uint8_t> encode(const KeyedRec& rec);
     static std::vector<uint8_t> encode(const KeyedProof& proof);
     static std::vector<uint8_t> encode(const KeyedAbsence& absence);
+    // The person's summary (blockchain.md §5.6): the SUMMARY payload is a map
+    // {0: state hash, 1: branch count, 2?: [index, hash], 3?: [period, epoch,
+    // root hash, count]}; a branch state is [node, tip_index, tip_hash,
+    // blocks_root]; a manifest — the states by ascending node; a proof —
+    // [state, path].
+    static std::vector<uint8_t> encode(const SummaryPayload& payload);
+    static std::vector<uint8_t> encode(const BranchState& state);
+    static std::vector<uint8_t> encode_manifest(const std::vector<BranchState>& manifest);
+    static std::vector<uint8_t> encode(const SummaryProof& proof);
 
     // Deserialize from CBOR. Throws: SerializationError on malformed input.
     static Node          decode_node         (const uint8_t* data, size_t len);
@@ -53,6 +63,11 @@ public:
     static KeyedRec      decode_keyed_rec    (const uint8_t* data, size_t len);
     static KeyedProof    decode_keyed_proof  (const uint8_t* data, size_t len);
     static KeyedAbsence  decode_keyed_absence(const uint8_t* data, size_t len);
+    // One form per value here too: keys in order, nothing unknown, nothing after.
+    static SummaryPayload decode_summary_payload(const uint8_t* data, size_t len);
+    static BranchState   decode_branch_state (const uint8_t* data, size_t len);
+    static std::vector<BranchState> decode_manifest(const uint8_t* data, size_t len);
+    static SummaryProof  decode_summary_proof(const uint8_t* data, size_t len);
 };
 
 } // namespace blockchain

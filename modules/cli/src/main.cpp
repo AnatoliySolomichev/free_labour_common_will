@@ -350,6 +350,7 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--re", "--hops", "--limit", "--from", "--speed",
     "--claim", "--video", "--mirror", "--name", "--better", "--text-file",
     "--stars", "--deal", "--browser", "--profile", "--extension-id", "--docker",
+    "--summary", "--at",
 };
 
 // True when a standalone flag (no value) is present.
@@ -6744,6 +6745,236 @@ static int cmd_tool_show(const fs::path& data_dir, int argc, char** argv) {
     return 0;
 }
 
+// ── The person's summary (blockchain.md §5.6, blockchain.md §6.8) ─────────────
+
+// The last block of every other branch of the chain that holds blocks.
+struct OtherTip {
+    NodeIndex  node;
+    BlockIndex index;
+    Hash       hash;
+    bool operator==(const OtherTip& o) const {
+        return node == o.node && index == o.index && hash == o.hash;
+    }
+};
+
+static std::vector<NodeIndex> own_nodes(Context& ctx) {
+    std::vector<NodeIndex> nodes;
+    ctx.storage.for_each_node([&](const UserId& chain, const Node& n) {
+        if (chain == ctx.user_id) nodes.push_back(n.index);
+        return true;
+    });
+    std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    return nodes;
+}
+
+static std::vector<OtherTip> other_tips(Context& ctx, NodeIndex vertex) {
+    std::vector<OtherTip> out;
+    for (const NodeIndex node : own_nodes(ctx)) {
+        if (node == vertex) continue;
+        const auto tip = ctx.storage.branch_tip_index(ctx.user_id, node);
+        if (!tip.has_value()) continue;
+        out.push_back({node, *tip,
+                       Crypto::hash_block(ctx.storage.get_block({ctx.user_id, node, *tip}))});
+    }
+    return out;
+}
+
+// Whether the vertex owes a summary before a merge (blockchain.md §6.8): the
+// tip of some other branch moved since its last summary, or there is none yet
+// while other branches hold blocks.
+static bool summary_due(Context& ctx, NodeIndex vertex) {
+    const auto others = other_tips(ctx, vertex);
+    const auto last   = ctx.bc.last_summary(ctx.user_id, vertex);
+    if (!last.has_value()) return !others.empty();
+    const auto manifest = ctx.storage.get_summary_manifest(last->address);
+    if (!manifest.has_value()) return true;            // its list is not here: write anew
+    std::vector<OtherTip> then;
+    for (const BranchState& b : *manifest)
+        if (b.node != vertex) then.push_back({b.node, b.tip_index, b.tip_hash});
+    return !(then == others);
+}
+
+static SummaryPayload summary_payload(const Block& b) {
+    return Serializer::decode_summary_payload(b.payload.data(), b.payload.size());
+}
+
+// Before a merge the vertex writes a summary, when one is due, so that the
+// merge fixes the whole tree of the person (blockchain.md §5.3,
+// blockchain.md §6.8). It comes before the tip the partner takes.
+// --no-summary skips it.
+static void summary_before_merge(Context& ctx, int argc, char** argv, const std::string& via,
+                                 Timestamp now) {
+    if (flag_present(argc, argv, "--no-summary") || !summary_due(ctx, ctx.leaf)) return;
+    const Block s = ctx.bc.write_summary(ctx.user_id, ctx.leaf, ctx.working_kp, now);
+    std::cerr << "Summary #" << s.address.block_index << " written before the merge: "
+              << summary_payload(s).state.count << " branch(es) under one hash\n";
+    if (!via.empty()) upload_block(ctx, via, s);
+}
+
+// bc summary write [--leaf L] [--via URL]
+static int cmd_summary_write(const fs::path& data_dir, int argc, char** argv) {
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    const auto  now = static_cast<Timestamp>(std::time(nullptr));
+    const Block s   = ctx.bc.write_summary(ctx.user_id, leaf, ctx.working_kp, now);
+    const auto  p   = summary_payload(s);
+    std::cout << "summary #" << s.address.block_index
+              << "  hash: " << to_hex(Crypto::hash_block(s).bytes) << "\n";
+    std::cout << "root: " << to_hex(p.state.hash.bytes) << "  branches: " << p.state.count << "\n";
+    const auto via = flag_val(argc, argv, "--via");
+    if (!via.empty()) upload_block(ctx, via, s);
+    return 0;
+}
+
+// bc summary show [--leaf L] [--check]
+// The branch's last summary: its branches and root. --check: the list kept
+// beside it against the storage now, and which branches moved on since.
+static int cmd_summary_show(const fs::path& data_dir, int argc, char** argv) {
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    const auto last = ctx.bc.last_summary(ctx.user_id, leaf);
+    if (!last.has_value()) {
+        std::cout << "(no summary in branch " << leaf << " yet — bc summary write"
+                  << (leaf != DEFAULT_LEAF ? " --leaf " + std::to_string(leaf) : std::string())
+                  << ")\n";
+        return 0;
+    }
+    const auto p = summary_payload(*last);
+    std::cout << "summary #" << last->address.block_index
+              << "  hash: " << to_hex(Crypto::hash_block(*last).bytes) << "\n";
+    std::cout << "root: " << to_hex(p.state.hash.bytes) << "  branches: " << p.state.count << "\n";
+    if (p.prev_summary)
+        std::cout << "previous summary: #" << p.prev_summary->index << "\n";
+    const auto manifest = ctx.storage.get_summary_manifest(last->address);
+    if (!manifest.has_value()) {
+        std::cout << "(the list of branches of this summary is not kept on this device)\n";
+        return flag_present(argc, argv, "--check") ? 1 : 0;
+    }
+    std::cout << "  " << std::left << std::setw(12) << "branch" << std::setw(8) << "tip"
+              << "hash\n";
+    for (const BranchState& b : *manifest)
+        std::cout << "  " << std::left << std::setw(12) << b.node << std::setw(8)
+                  << ("#" + std::to_string(b.tip_index)) << to_hex(b.tip_hash.bytes).substr(0, 16)
+                  << "…" << (b.node == leaf ? "  (this branch, before the summary)" : "") << "\n";
+    if (!flag_present(argc, argv, "--check")) return 0;
+
+    // The list against the root, then against the storage now.
+    bool ok = Summary::state_of(*manifest) == p.state;
+    if (!ok) std::cout << "⚠ the list does not give the summary's root\n";
+    for (const BranchState& b : *manifest) {
+        const auto tip = ctx.storage.branch_tip_index(ctx.user_id, b.node);
+        if (!tip.has_value() || *tip < b.tip_index) {
+            std::cout << "⚠ branch " << b.node << ": block #" << b.tip_index
+                      << " is not on this device any more\n";
+            ok = false;
+            continue;
+        }
+        std::vector<Block> blocks;
+        for (BlockIndex i = 0; i <= b.tip_index; ++i)
+            blocks.push_back(ctx.storage.get_block({ctx.user_id, b.node, i}));
+        if (Crypto::hash_block(blocks.back()) != b.tip_hash ||
+            Summary::blocks_root(blocks) != b.blocks_root) {
+            std::cout << "⚠ branch " << b.node << ": its blocks up to #" << b.tip_index
+                      << " are not the ones in the summary\n";
+            ok = false;
+        }
+    }
+    std::vector<std::string> moved;
+    for (const OtherTip& t : other_tips(ctx, leaf)) {
+        const auto then = std::find_if(manifest->begin(), manifest->end(),
+                                       [&](const BranchState& x) { return x.node == t.node; });
+        if (then == manifest->end())
+            moved.push_back("branch " + std::to_string(t.node) + ": new, " +
+                            std::to_string(t.index + 1) + " block(s)");
+        else if (then->tip_index != t.index)
+            moved.push_back("branch " + std::to_string(t.node) + ": moved on from #" +
+                            std::to_string(then->tip_index) + " to #" + std::to_string(t.index));
+    }
+    const auto vtip = *ctx.storage.branch_tip_index(ctx.user_id, leaf);
+    if (vtip > last->address.block_index)
+        moved.push_back("this branch: " + std::to_string(vtip - last->address.block_index) +
+                        " block(s) after the summary");
+    std::cout << (ok ? "the list checks: it gives the root, and the blocks here are its blocks\n"
+                     : "the list does NOT check\n");
+    if (moved.empty()) std::cout << "no branch moved on since the summary\n";
+    for (const auto& m : moved) std::cout << "  " << m << "\n";
+    return ok ? 0 : 1;
+}
+
+// bc summary prove --node N [--leaf L] [--at INDEX]
+// The summary block and the proof that branch N is in it, as hex.
+static int cmd_summary_prove(const fs::path& data_dir, int argc, char** argv) {
+    const auto node_s = flag_val(argc, argv, "--node");
+    if (node_s.empty()) {
+        std::cerr << "Usage: bc summary prove --node N [--leaf L] [--at INDEX]\n";
+        return 1;
+    }
+    const auto node = static_cast<NodeIndex>(std::stoull(node_s, nullptr, 0));
+    const NodeIndex leaf = parse_leaf_index(argc, argv);
+    Context ctx(data_dir, leaf);
+    BlockAddress at{ctx.user_id, leaf, 0};
+    const auto at_s = flag_val(argc, argv, "--at");
+    if (!at_s.empty()) {
+        at.block_index = static_cast<BlockIndex>(std::stoul(at_s));
+    } else {
+        const auto last = ctx.bc.last_summary(ctx.user_id, leaf);
+        if (!last.has_value()) {
+            std::cerr << "No summary in branch " << leaf << " — bc summary write\n";
+            return 1;
+        }
+        at = last->address;
+    }
+    const SummaryProof proof = ctx.bc.prove_branch(at, node);
+    const auto block_bytes = Serializer::encode(ctx.storage.get_block(at));
+    const auto proof_bytes = Serializer::encode(proof);
+    std::cout << "summary: " << to_hex(block_bytes.data(), block_bytes.size()) << "\n";
+    std::cout << "proof:   " << to_hex(proof_bytes.data(), proof_bytes.size()) << "\n";
+    std::cerr << "branch " << node << " at #" << proof.branch.tip_index << " in summary #"
+              << at.block_index << " (" << proof.path.siblings.size() << " step(s) to its root)\n";
+    return 0;
+}
+
+// bc summary verify --summary HEX --proof HEX
+static int cmd_summary_verify(int argc, char** argv) {
+    const auto s_hex = flag_val(argc, argv, "--summary");
+    const auto p_hex = flag_val(argc, argv, "--proof");
+    if (s_hex.empty() || p_hex.empty()) {
+        std::cerr << "Usage: bc summary verify --summary HEX --proof HEX\n";
+        return 1;
+    }
+    const auto fail = [](const std::string& why) {
+        std::cout << "не сходится: " << why << "\n";
+        return 1;
+    };
+    Block block;
+    SummaryProof proof;
+    try {
+        const auto sb = from_hex_vec(s_hex);
+        block = Serializer::decode_block(sb.data(), sb.size());
+    } catch (const std::exception&) { return fail("блок сводки не читается"); }
+    try {
+        const auto pb = from_hex_vec(p_hex);
+        proof = Serializer::decode_summary_proof(pb.data(), pb.size());
+    } catch (const std::exception&) { return fail("доказательство не читается"); }
+    if (block.type != BlockType::SUMMARY) return fail("блок — не сводка");
+    SummaryPayload p;
+    try { p = summary_payload(block); }
+    catch (const std::exception&) { return fail("содержимое сводки не читается"); }
+    if (proof.branch.node == block.address.node_index &&
+        (block.address.block_index == 0 || proof.branch.tip_index != block.address.block_index - 1 ||
+         proof.branch.tip_hash != block.prev_hash))
+        return fail("ветка сводки названа не в том виде, в каком стояла перед сводкой");
+    if (!Summary::verify(block, proof)) return fail("путь не приводит к корню сводки");
+    std::cout << "входит: ветка " << proof.branch.node << " (последний блок #"
+              << proof.branch.tip_index << ", " << to_hex(proof.branch.tip_hash.bytes).substr(0, 16)
+              << "…) — в сводке #" << block.address.block_index << " цепи "
+              << to_hex(block.address.user_id.bytes).substr(0, 16) << "…, веток в ней "
+              << p.state.count << "\n";
+    std::cerr << "(подпись блока сводки здесь не проверяется: её проверяет тот, кто берёт блок)\n";
+    return 0;
+}
+
 // bc merge prepare [--leaf L]
 // Builds and prints your BranchTipInfo as a hex blob — send to your merge partner.
 static int cmd_merge_prepare(const fs::path& data_dir, int argc, char** argv) {
@@ -6751,6 +6982,10 @@ static int cmd_merge_prepare(const fs::path& data_dir, int argc, char** argv) {
     Context ctx(data_dir, leaf);
     MergeSession session(ctx.storage, ctx.validator);
 
+    // The tip printed here is what the partner's half takes: the summary comes
+    // before it (blockchain.md §6.8). An empty branch writes none: it merges not.
+    if (ctx.storage.branch_tip_index(ctx.user_id, leaf).has_value())
+        summary_before_merge(ctx, argc, argv, "", static_cast<Timestamp>(std::time(nullptr)));
     const auto tip = session.prepare_tip(ctx.user_id, leaf);
     if (tip.tip_address.block_index == EMPTY_BRANCH_INDEX) {
         std::cerr << "Branch is empty — append a stub block first: bc block stub\n";
@@ -6978,6 +7213,9 @@ static int cmd_merge_run(const fs::path& data_dir, int argc, char** argv) {
     MergeSession session(ctx.storage, ctx.validator);
     chainsync::ParticipantCache cache(data_dir / "sync_cache");
     const auto now = static_cast<Timestamp>(std::time(nullptr));
+    // The summary before the tip goes out in the OFFER (blockchain.md §6.8).
+    if (ctx.storage.branch_tip_index(ctx.user_id, leaf).has_value())
+        summary_before_merge(ctx, argc, argv, via, now);
     chainsync::MergeDialogue dialogue(
         session, cache,
         chainsync::MergeConfig{ctx.user_id, leaf, ctx.working_kp, now, depth});
@@ -7142,6 +7380,10 @@ static int cmd_merge_serve(const fs::path& data_dir, int argc, char** argv) {
                 const auto rf = fetch_import_revocations(ctx.storage, env.from, via, &ctx.user_id);
                 if (rf.imported > 0)
                     std::cerr << "partner revocations refreshed: " << rf.imported << "\n";
+                // The summary before the tip goes out in the ACCEPT (blockchain.md §6.8).
+                if (ctx.storage.branch_tip_index(ctx.user_id, leaf).has_value())
+                    summary_before_merge(ctx, argc, argv, via,
+                                         static_cast<Timestamp>(std::time(nullptr)));
                 it = serving.emplace(key, std::make_unique<Serving>(
                          ctx, cache, leaf, depth, channel, env)).first;
                 std::cerr << "Dialogue opened by "
@@ -11027,6 +11269,10 @@ static std::string block_gist(const Block& b) {
         case BlockType::REVOCATION:   return "[отзыв]";
         case BlockType::BIRTH:        return "[рождение]";
         case BlockType::KEY_REPLACEMENT: return "[замена ключа]";
+        case BlockType::SUMMARY:
+            try {
+                return "[сводка: веток " + std::to_string(summary_payload(b).state.count) + "]";
+            } catch (const std::exception&) { return "[сводка]"; }
         case BlockType::DATA:         break;
     }
     if (b.payload.size() == 1 && b.payload[0] == 0x80) return "[заглушка]";
@@ -11836,6 +12082,19 @@ Means of production (ИР-011, records.md §10.2, records.md §9.4):
                                        сверх сетевой цены названных осей и КТО
   fetch <chain>/<hash> --via URL   Fetch any foreign block for local reading
 
+The person's summary — one hash over the tips of all branches (blockchain.md §5.6):
+  summary write [--via URL]        Write the summary as the next block of the
+                                       --leaf branch (the vertex); print root, branches
+  summary show [--check]           The last summary: its branches and root;
+                                       --check: against the blocks here, and which
+                                       branches moved on since
+  summary prove --node N           Print the summary block and the proof that
+    [--at INDEX]                       branch N is in it (default: the last summary)
+  summary verify --summary HEX     Check such a proof: «входит» or «не сходится»
+    --proof HEX
+  Before a merge (merge run, merge serve, merge prepare) the vertex writes a
+  summary when another branch moved since its last one; --no-summary skips it.
+
 Merge over a relay (sync.md §4.1):
   merge run                        Initiate a merge and drive it to completion
     --peer UID_HEX                     partner's User ID
@@ -12089,6 +12348,10 @@ int main(int argc, char** argv) {
         else if (cmd == "block"     && subcmd == "stub")    return cmd_block_stub(data_dir, argc, argv);
         else if (cmd == "block"     && subcmd == "push")    return cmd_block_push(data_dir, argc, argv);
         else if (cmd == "list")                             return cmd_list(data_dir, argc, argv);
+        else if (cmd == "summary"   && subcmd == "write")   return cmd_summary_write(data_dir, argc, argv);
+        else if (cmd == "summary"   && subcmd == "show")    return cmd_summary_show(data_dir, argc, argv);
+        else if (cmd == "summary"   && subcmd == "prove")   return cmd_summary_prove(data_dir, argc, argv);
+        else if (cmd == "summary"   && subcmd == "verify")  return cmd_summary_verify(argc, argv);
         else if (cmd == "merge"     && subcmd == "prepare") return cmd_merge_prepare(data_dir, argc, argv);
         else if (cmd == "merge"     && subcmd == "create")  return cmd_merge_create(data_dir, argc, argv);
         else if (cmd == "merge"     && subcmd == "answer")  return cmd_merge_answer(data_dir, argc, argv);

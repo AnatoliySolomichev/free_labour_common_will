@@ -106,6 +106,8 @@ enum class BlockType : uint8_t {
     KEY_ROTATION,  // ротация рабочего ключа (blockchain.md §6.6)
     REVOCATION,    // отзыв скомпрометированного узла (blockchain.md §6.7)
     BIRTH,         // рождение узла в ветке родителя (blockchain.md §11.2)
+    KEY_REPLACEMENT, // ветка берёт ключ замены (blockchain.md §6.7, правило 9)
+    SUMMARY,       // сводка человека: один хеш над вершинами всех веток (blockchain.md §5.6)
 };
 
 } // namespace blockchain
@@ -265,6 +267,38 @@ class KeyPathCert {
 };
 ```
 
+### 5.10. Сводка человека
+
+Содержимое блока `SUMMARY` и состояние ветки (`blockchain.md §5.6`). `KeyedRec` — узел дерева по ключам (раздел 8а) — объявлен здесь же, в `types.h`: его несут содержимое сводки и подтверждение круга.
+
+```cpp
+struct KeyedRec {                 // узел дерева по ключам: хеш и число листьев
+    Hash     hash{};              // нули у пустого узла
+    uint64_t count = 0;
+};
+
+struct BranchState {              // состояние одной ветки цепи
+    NodeIndex  node;              // узел ветки
+    BlockIndex tip_index;         // номер последнего блока
+    Hash       tip_hash;          // его отпечаток
+    Hash       blocks_root;       // корень Меркла над блоками 0 … tip_index
+};
+
+struct SeenCut {                  // подтверждение круга отсечки — ставит отсечка
+    uint64_t period;              // длина периода, секунды
+    uint64_t epoch;               // номер круга
+    KeyedRec root;                // корень круга: хеш и число цепей
+};
+
+struct SummaryRef { BlockIndex index; Hash hash; };   // предыдущая сводка ветки
+
+struct SummaryPayload {
+    KeyedRec                  state;         // корень дерева человека: хеш и число веток
+    std::optional<SummaryRef> prev_summary;  // нет у первой сводки ветки
+    std::optional<SeenCut>    seen_cut;
+};
+```
+
 ---
 
 ## 6. Иерархия исключений
@@ -409,7 +443,7 @@ public:
 ```cpp
 namespace blockchain {
 
-struct KeyedRec {
+struct KeyedRec {         // объявлен в types.h (раздел 5.10): его несёт и сводка
     Hash     hash{};      // нули у пустого узла
     uint64_t count = 0;
     bool empty() const noexcept { return count == 0; }
@@ -487,6 +521,51 @@ static KeyedAbsence decode_keyed_absence(const uint8_t* data, size_t len);
 
 ---
 
+## 8б. `Summary` — сводка человека
+
+Чистые функции сводки (`blockchain.md §5.6`), без хранилища; заголовок — `summary.h`.
+
+```cpp
+struct SummaryProof {             // «ветка такая-то входит в сводку»
+    BranchState branch;
+    KeyedProof  path;             // путь в дереве человека (key_bits = 32)
+};
+
+class Summary {
+public:
+    Summary() = delete;
+    static constexpr std::size_t kKeyBits = 32;
+
+    // H(0x04 ‖ be32(node) ‖ be32(tip_index) ‖ tip_hash ‖ blocks_root)
+    static Hash       branch_value(const BranchState& s) noexcept;
+    static KeyedEntry branch_entry(const BranchState& s);          // ключ be32(node)
+    // Корень по ведомости. Бросает: InvalidArgumentError (узел дважды)
+    static KeyedRec   state_of(const std::vector<BranchState>& manifest);
+    // Корень Меркла над блоками ветки №0 … по порядку. Бросает: SerializationError
+    static Hash       blocks_root(const std::vector<Block>& blocks);
+    // Блок — сводка, ветка входит в её дерево, запись самой вершины стоит
+    // сразу перед сводкой. Подпись блока не проверяет.
+    static bool verify(const Block& summary, const SummaryProof& proof) noexcept;
+};
+```
+
+**Кодек** (`Serializer`):
+
+```cpp
+static std::vector<uint8_t> encode(const SummaryPayload& payload);  // карта {0, 1, 2?, 3?}
+static std::vector<uint8_t> encode(const BranchState& state);       // [node, tip_index, tip_hash, blocks_root]
+static std::vector<uint8_t> encode_manifest(const std::vector<BranchState>& manifest); // по возрастанию узла
+static std::vector<uint8_t> encode(const SummaryProof& proof);      // [состояние, путь]
+// Один вид у значения: ключи по порядку, неизвестных нет, после — ничего.
+// Бросает: SerializationError
+static SummaryPayload           decode_summary_payload(const uint8_t* data, size_t len);
+static BranchState              decode_branch_state  (const uint8_t* data, size_t len);
+static std::vector<BranchState> decode_manifest      (const uint8_t* data, size_t len);
+static SummaryProof             decode_summary_proof (const uint8_t* data, size_t len);
+```
+
+---
+
 ## 9. `IStorage` / `LmdbStorage` — хранилище
 
 ### 9.1. Интерфейс `IStorage`
@@ -554,6 +633,16 @@ public:
         const std::function<bool(const Node&)>& gives_way = nullptr) = 0;
     // Все узлы на месте: тот, что на месте, затем лежащие рядом.
     virtual std::vector<Node> nodes_at(const UserId& user_id, NodeIndex index) const = 0;
+
+    // --- Ведомости сводок (blockchain.md §5.6) ---
+
+    // Состояния веток, из которых посчитан корень сводки, — рядом с блоком
+    // сводки, по её адресу. Перезапись разрешена. Бросает: StorageError
+    virtual void put_summary_manifest(const BlockAddress& summary_at,
+                                      const std::vector<BranchState>& manifest) = 0;
+    // nullopt — ведомости по этому адресу нет. Бросает: StorageError, SerializationError
+    virtual std::optional<std::vector<BranchState>> get_summary_manifest(
+        const BlockAddress& summary_at) const = 0;
 
     // --- Транзакции ---
 
@@ -867,6 +956,28 @@ public:
     void restore_branch(const UserId& user_id, NodeIndex node_index,
                         const std::vector<Block>& blocks);
 
+    // ─── Сводка человека (blockchain.md §5.6, blockchain.md §6.8) ─────────
+
+    // Состояния всех веток цепи с блоками, по возрастанию узла; вершина — до
+    // своего блока с номером `before` (при before == 0 её нет).
+    // Бросает: StorageError, NodeNotFoundError, BlockNotFoundError
+    std::vector<BranchState> branch_states(const UserId& user_id, NodeIndex vertex,
+                                           BlockIndex before) const;
+    // Пишет сводку следующим блоком ветки `vertex` — не раньше блока, за которым
+    // она стоит, — и сохраняет её ведомость.
+    // Бросает: CryptoError, StorageError, NodeNotFoundError, RevocationError,
+    //          InvalidArgumentError (неверный номер узла)
+    Block write_summary(const UserId& user_id, NodeIndex vertex,
+                        const KeyPair& working_keypair, Timestamp timestamp,
+                        std::optional<SeenCut> seen_cut = std::nullopt);
+    // Последняя сводка ветки, если есть. Бросает: StorageError
+    std::optional<Block> last_summary(const UserId& user_id, NodeIndex vertex) const;
+    // Доказательство по сохранённой ведомости.
+    // Бросает: BlockNotFoundError (нет блока или ведомости),
+    //          InvalidArgumentError (не сводка; ветки в сводке нет),
+    //          ChainIntegrityError (ведомость не даёт корня сводки)
+    SummaryProof prove_branch(const BlockAddress& summary_at, NodeIndex node) const;
+
     // ─── Чтение ───────────────────────────────────────────────────────────
 
     // Бросает: BlockNotFoundError
@@ -987,6 +1098,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.13** — сводка человека (решение участника 2026-11-14, `blockchain.md §5.6`): `BlockType::SUMMARY`, `BranchState`, `SeenCut`, `SummaryRef`, `SummaryPayload` (раздел 5.10; `KeyedRec` переехал в `types.h`); `Summary`, `SummaryProof` и их кодек (раздел 8б); `IStorage::put_summary_manifest`, `IStorage::get_summary_manifest`, таблица `summaries`; `Blockchain::branch_states`, `Blockchain::write_summary`, `Blockchain::last_summary`, `Blockchain::prove_branch`.
 - **v0.12** — дерево по ключам (решение участника 2026-11-14, `blockchain.md §5.5`): `KeyedTree`, `KeyedRec`, `KeyedEntry`, `KeyedProof`, `KeyedAbsence` (раздел 8а); кодек узла, пути и отсутствия в `Serializer`.
 - **v0.11** — счётчик HLL снят (решение участника 2026-11-14, `blockchain.md §11.12`): `HllSketch` удалён; `MergeSnapshot` — один `merkle_root`, без `hll`, `sketch_hash()`, `estimate()`; `MergePayload` без `hll_hash`; `write_half` и `check_partner_half` работают с одним корнем.
 - **v0.10** — печать паролем (решение участника 2026-11-13, `blockchain.md §4.5`): `Crypto::seal`, `Crypto::open_sealed`, `Crypto::Strength`.

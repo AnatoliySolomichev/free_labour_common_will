@@ -10,6 +10,7 @@
 #include "validator.h"
 #include "revocation.h"
 #include "merge_session.h"
+#include "summary.h"
 
 #include <functional>
 #include <vector>
@@ -139,6 +140,32 @@ public:
     // advanced by KEY_ROTATION blocks in the branch (blockchain.md §6.6).
     // Throws: NodeNotFoundError, BlockNotFoundError.
     PublicKey effective_working_pubkey(const UserId& user_id, NodeIndex node_index) const;
+
+    // ── The person's summary (blockchain.md §5.6, blockchain.md §6.8) ──────────
+
+    // The states of all the chain's branches that hold blocks, by ascending
+    // node; the vertex as it stood before its block number `before` (no entry
+    // when before == 0). Throws: StorageError, NodeNotFoundError,
+    // BlockNotFoundError (the vertex has no block before-1).
+    std::vector<BranchState> branch_states(const UserId& user_id, NodeIndex vertex,
+                                           BlockIndex before) const;
+
+    // Writes the summary as the next block of branch `vertex` and keeps its
+    // manifest. The branch must be writable (blockchain.md §6.7).
+    // Throws: CryptoError, StorageError, NodeNotFoundError, RevocationError,
+    //         InvalidArgumentError (invalid node index).
+    Block write_summary(const UserId& user_id, NodeIndex vertex,
+                        const KeyPair& working_keypair, Timestamp timestamp,
+                        std::optional<SeenCut> seen_cut = std::nullopt);
+
+    // The branch's last summary, if it has one. Throws: StorageError.
+    std::optional<Block> last_summary(const UserId& user_id, NodeIndex vertex) const;
+
+    // «Branch `node` is in the summary at `summary_at`», by the kept manifest.
+    // Throws: BlockNotFoundError (no such block, or no manifest kept for it),
+    //         InvalidArgumentError (not a summary; the branch is not in it),
+    //         ChainIntegrityError (the kept manifest does not give its root).
+    SummaryProof prove_branch(const BlockAddress& summary_at, NodeIndex node) const;
 
     // ── Reading ───────────────────────────────────────────────────────────────
 

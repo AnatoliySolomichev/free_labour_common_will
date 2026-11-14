@@ -973,6 +973,45 @@ TEST(BranchKeys, AggregatorsPassOnlySignedBlocks) {
     std::filesystem::remove_all(db_b);
 }
 
+// Сводка человека (blockchain.md §5.6) — блок как блок: подпись ветки при
+// входе, выдача по адресу, переход к соседу; с чужой подписью — 403.
+TEST(BranchKeys, ASummaryIsTakenGivenAndPassedLikeAnyBlock) {
+    Chain a("summary");
+    const auto db_a = std::filesystem::temp_directory_path() / "bc_branch_keys_summary_a";
+    const auto db_b = std::filesystem::temp_directory_path() / "bc_branch_keys_summary_b";
+    std::filesystem::remove_all(db_a);
+    std::filesystem::remove_all(db_b);
+    const Block b0 = a.write(a.keys.at(kLeaf));
+    const Block s  = a.bc->write_summary(a.uid, kLeaf, a.keys.at(kLeaf), ++a.now);
+    ASSERT_EQ(s.type, BlockType::SUMMARY);
+    {
+        AggregatorStorage storage_a(db_a), storage_b(db_b);
+        Live agg_a(storage_a, 18978);
+        const KeyPath kp = a.path();
+        ASSERT_EQ(agg_a.status(agg_a.cli.Post("/keypaths/" + hex(KeyPathCert::signer_key(kp).bytes),
+                                              cbor(kp), "application/cbor")),
+                  200);
+        ASSERT_EQ(agg_a.status(agg_a.cli.Post("/blocks", cbor(b0), "application/cbor")), 200);
+        EXPECT_EQ(agg_a.status(agg_a.cli.Post("/blocks", cbor(forged(s)), "application/cbor")), 403);
+        EXPECT_EQ(agg_a.status(agg_a.cli.Post("/blocks", cbor(s), "application/cbor")), 200);
+
+        const auto got = agg_a.cli.Get("/blocks/" + hex(a.uid.bytes) + "/" + std::to_string(kLeaf) +
+                                       "/" + std::to_string(s.address.block_index));
+        ASSERT_TRUE(got && got->status == 200);
+        EXPECT_EQ(got->body, cbor(s));
+
+        Live agg_b(storage_b, 18979, {"http://127.0.0.1:18978"});
+        bool arrived = false;
+        for (int i = 0; i < 100 && !arrived; ++i) {
+            arrived = storage_b.has_block_hash(Crypto::hash_block(s));
+            if (!arrived) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        EXPECT_TRUE(arrived) << "the summary did not pass to the neighbour within 10s";
+    }
+    std::filesystem::remove_all(db_a);
+    std::filesystem::remove_all(db_b);
+}
+
 // Настоящее слияние двух цепей на столе: половина инициатора `a`, ответ `b`.
 struct MergedPair {
     Block a0, b0, half, answer;

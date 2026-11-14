@@ -114,6 +114,19 @@ public:
     virtual std::optional<MergeSnapshot> get_snapshot(
         const UserId& user_id, NodeIndex leaf_index) const = 0;
 
+    // ── Summary manifests (blockchain.md §5.6) ──────────────────────────────────
+
+    // The list of branch states a summary's root was built from, kept beside
+    // the summary block at its address: proofs by an old summary are built from
+    // it after the branches moved on. Overwrite allowed. Throws: StorageError.
+    virtual void put_summary_manifest(const BlockAddress& summary_at,
+                                      const std::vector<BranchState>& manifest) = 0;
+
+    // nullopt — no manifest kept for that address. Throws: StorageError,
+    // SerializationError.
+    virtual std::optional<std::vector<BranchState>> get_summary_manifest(
+        const BlockAddress& summary_at) const = 0;
+
     // ── Transactions ──────────────────────────────────────────────────────────
 
     // RAII transaction: commits on commit(), rolls back on destruction without commit().
@@ -174,6 +187,11 @@ public:
         const UserId& user_id, NodeIndex leaf_index, const MergeSnapshot& snapshot) override;
     std::optional<MergeSnapshot> get_snapshot(
         const UserId& user_id, NodeIndex leaf_index) const override;
+
+    void put_summary_manifest(const BlockAddress& summary_at,
+                              const std::vector<BranchState>& manifest) override;
+    std::optional<std::vector<BranchState>> get_summary_manifest(
+        const BlockAddress& summary_at) const override;
 
     std::unique_ptr<Transaction> begin_write() override;
 
