@@ -353,6 +353,7 @@ static const std::set<std::string> VALUE_FLAGS = {
     "--claim", "--video", "--mirror", "--name", "--better", "--text-file",
     "--stars", "--deal", "--browser", "--profile", "--extension-id", "--docker",
     "--summary", "--at", "--epoch", "--period", "--samples", "--min-acceptors", "--min-holders",
+    "--block", "--index", "--root", "--count", "-o",
 };
 
 // True when a standalone flag (no value) is present.
@@ -6801,6 +6802,23 @@ static SummaryPayload summary_payload(const Block& b) {
     return Serializer::decode_summary_payload(b.payload.data(), b.payload.size());
 }
 
+// A summary goes up with its manifest beside it (sync.md §13.10): with it the
+// aggregator assembles proofs of this chain's blocks for others.
+static void upload_summary(Context& ctx, const std::string& via, const Block& s) {
+    upload_block(ctx, via, s);
+    const auto manifest = ctx.storage.get_summary_manifest(s.address);
+    if (!manifest) return;
+    const auto bytes = Serializer::encode_manifest(*manifest);
+    httplib::Client cli(via);
+    cli.set_connection_timeout(5);
+    const auto res = cli.Post("/summaries/" + to_hex(Crypto::hash_block(s).bytes),
+                              std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                              "application/cbor");
+    if (!res || res->status != 200)
+        std::cerr << "the summary's manifest did not go up to " << via << ": "
+                  << (res ? "answer " + std::to_string(res->status) : std::string("no answer")) << "\n";
+}
+
 // Before a merge the vertex writes a summary, when one is due, so that the
 // merge fixes the whole tree of the person (blockchain.md §5.3,
 // blockchain.md §6.8). It comes before the tip the partner takes.
@@ -6811,7 +6829,7 @@ static void summary_before_merge(Context& ctx, int argc, char** argv, const std:
     const Block s = ctx.bc.write_summary(ctx.user_id, ctx.leaf, ctx.working_kp, now);
     std::cerr << "Summary #" << s.address.block_index << " written before the merge: "
               << summary_payload(s).state.count << " branch(es) under one hash\n";
-    if (!via.empty()) upload_block(ctx, via, s);
+    if (!via.empty()) upload_summary(ctx, via, s);
 }
 
 // bc summary write [--leaf L] [--via URL]
@@ -6825,7 +6843,7 @@ static int cmd_summary_write(const fs::path& data_dir, int argc, char** argv) {
               << "  hash: " << to_hex(Crypto::hash_block(s).bytes) << "\n";
     std::cout << "root: " << to_hex(p.state.hash.bytes) << "  branches: " << p.state.count << "\n";
     const auto via = flag_val(argc, argv, "--via");
-    if (!via.empty()) upload_block(ctx, via, s);
+    if (!via.empty()) upload_summary(ctx, via, s);
     return 0;
 }
 
@@ -7361,7 +7379,7 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
         std::cout << "round " << E << ": checked in already — summary #"
                   << have->address.block_index << " of branch " << have->address.node_index
                   << "; nothing written\n";
-        upload_block(ctx, via, *have);                    // it is on the aggregator, once more
+        upload_summary(ctx, via, *have);                  // it is on the aggregator, once more
         return 0;
     }
     // The confirmation (sync.md §13.6): the sample of the last closed round
@@ -7397,7 +7415,7 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
         }
     }
     const Block s = ctx.bc.write_summary(ctx.user_id, leaf, ctx.working_kp, now, seen);
-    upload_block(ctx, via, s);
+    upload_summary(ctx, via, s);
     std::cout << "round " << E << ": checked in — summary #" << s.address.block_index
               << " of branch " << leaf << ", " << summary_payload(s).state.count << " branch(es)\n";
     if (seen)
@@ -7520,6 +7538,258 @@ static int cmd_cut_audit(const fs::path& data_dir, int argc, char** argv) {
         }
     }
     return o.all_passed() ? 0 : 1;
+}
+
+// ── The chain proof: from a block to the planetary hash (sync.md §13.9) ──────
+
+// A kept path of a round: data_dir/cuts/<P>/<E>.path — [P, E, root, summary, path].
+struct SavedCutPath {
+    uint64_t   period = 0, epoch = 0;
+    KeyedRec   root;
+    Block      summary;
+    KeyedProof proof;
+};
+
+static std::optional<SavedCutPath> load_cut_path_file(const fs::path& file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return std::nullopt;
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    try {
+        chainsync::wire::CborReader r{bytes.data(), bytes.size()};
+        if (r.head(4) != 5) return std::nullopt;
+        SavedCutPath s;
+        s.period = r.head(0);
+        s.epoch  = r.head(0);
+        size_t b = r.skip();
+        s.root = Serializer::decode_keyed_rec(r.data + b, r.pos - b);
+        b = r.skip();
+        s.summary = Serializer::decode_block(r.data + b, r.pos - b);
+        b = r.skip();
+        s.proof = Serializer::decode_keyed_proof(r.data + b, r.pos - b);
+        r.expect_end();
+        return s;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+// The kept path of round E (any period, or P when given); without E — the latest kept.
+static std::optional<SavedCutPath> find_cut_path(const fs::path& data_dir,
+                                                 std::optional<uint64_t> period,
+                                                 std::optional<uint64_t> epoch) {
+    std::optional<SavedCutPath> best;
+    const auto root = data_dir / "cuts";
+    if (!fs::exists(root)) return best;
+    for (const auto& pdir : fs::directory_iterator(root)) {
+        if (!pdir.is_directory()) continue;
+        for (const auto& f : fs::directory_iterator(pdir.path())) {
+            if (f.path().extension() != ".path") continue;
+            const auto s = load_cut_path_file(f.path());
+            if (!s) continue;
+            if (period && s->period != *period) continue;
+            if (epoch && s->epoch != *epoch) continue;
+            if (!best || s->epoch > best->epoch) best = s;
+        }
+    }
+    return best;
+}
+
+static std::optional<Block> own_block_by_hash(Context& ctx, const Hash& h) {
+    for (const NodeIndex node : own_nodes(ctx)) {
+        const auto tip = ctx.storage.branch_tip_index(ctx.user_id, node);
+        if (!tip) continue;
+        for (BlockIndex i = 0; i <= *tip; ++i) {
+            Block b = ctx.storage.get_block({ctx.user_id, node, i});
+            if (Crypto::hash_block(b) == h) return b;
+        }
+    }
+    return std::nullopt;
+}
+
+static void write_bytes(const fs::path& file, const std::vector<uint8_t>& bytes) {
+    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!f) throw std::runtime_error("cannot write " + file.string());
+}
+
+static std::string out_flag(int argc, char** argv) {
+    const auto o = flag_val(argc, argv, "-o");
+    return o.empty() ? flag_val(argc, argv, "--out") : o;
+}
+
+// bc proof make --block HASH [--epoch E] [--via URL] [-o FILE]
+// The proof of an own block: the path in the round kept by bc cut path, or,
+// with --via, the aggregator's.
+static int cmd_proof_make(const fs::path& data_dir, int argc, char** argv) {
+    const auto hash_s = flag_val(argc, argv, "--block");
+    Hash h{};
+    if (!from_hex(hash_s, h.bytes.data(), 32)) {
+        std::cerr << "Usage: bc proof make --block HASH [--epoch E] [--via URL] [-o FILE]\n";
+        return 1;
+    }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    const auto block = own_block_by_hash(ctx, h);
+    if (!block) { std::cerr << "no own block with that hash on this device\n"; return 1; }
+    const auto via = flag_val(argc, argv, "--via");
+    const auto e_s = flag_val(argc, argv, "--epoch");
+    std::optional<SavedCutPath> round;
+    if (!via.empty()) {
+        std::string why;
+        const auto r = cut_round_asked(via, argc, argv, &why);
+        if (!r) { std::cerr << "proof make: " << why << "\n"; return 1; }
+        const CutVerdict v = check_chain_in_cut(ctx, via, *r, ctx.user_id);
+        if (!(v.in && v.ok)) {
+            std::cerr << "proof make: my path in round " << r->epoch << " — "
+                      << (v.why.empty() ? std::string("I am not in it") : v.why) << "\n";
+            return 1;
+        }
+        round = SavedCutPath{r->period, r->epoch, r->root, v.path->summary, v.path->proof};
+    } else {
+        round = find_cut_path(data_dir, std::nullopt,
+                              e_s.empty() ? std::nullopt : std::optional<uint64_t>(std::stoull(e_s)));
+        if (!round) {
+            std::cerr << "proof make: no kept path of " << (e_s.empty() ? "any round" : "round " + e_s)
+                      << " — bc cut path --via URL, or give --via\n";
+            return 1;
+        }
+    }
+    ChainProof p;
+    p.block = *block;
+    try {
+        p.in_branch = ctx.bc.prove_block(block->address, round->summary.address);
+    } catch (const std::exception& e) {
+        std::cerr << "proof make: " << e.what() << "\n";
+        return 1;
+    }
+    const SummaryProof sp = ctx.bc.prove_branch(round->summary.address, block->address.node_index);
+    p.branch       = sp.branch;
+    p.in_person    = sp.path;
+    p.summary      = round->summary;
+    p.in_cut       = round->proof;
+    p.period       = round->period;
+    p.epoch        = round->epoch;
+    p.summary_path = KeyPathCert::build(ctx.storage, ctx.user_id, round->summary.address.node_index);
+    p.block_path   = KeyPathCert::build(ctx.storage, ctx.user_id, block->address.node_index);
+    const ChainProofResult checked = ChainProofCheck::verify(p, round->root);
+    if (!checked.ok()) {
+        std::cerr << "proof make: the proof does not check: "
+                  << ChainProofCheck::failure_text(checked.failure) << "\n";
+        return 1;
+    }
+    const std::string out = out_flag(argc, argv).empty()
+        ? "proof-" + to_hex(h.bytes).substr(0, 16) + "-" + std::to_string(round->epoch) + ".cbor"
+        : out_flag(argc, argv);
+    write_bytes(out, Serializer::encode(p));
+    std::cout << "proof of block #" << block->address.block_index << " of branch "
+              << block->address.node_index << " to round " << round->epoch << " (root "
+              << to_hex(round->root.hash.bytes).substr(0, 16) << "…, " << round->root.count
+              << " chain(s)): " << out << "\n";
+    return 0;
+}
+
+// bc proof fetch --chain HEX --node N --index I --via URL [--epoch E] [-o FILE]
+static int cmd_proof_fetch(const fs::path& data_dir, int argc, char** argv) {
+    const auto via     = flag_val(argc, argv, "--via");
+    const auto chain_s = flag_val(argc, argv, "--chain");
+    const auto node_s  = flag_val(argc, argv, "--node");
+    const auto index_s = flag_val(argc, argv, "--index");
+    UserId chain{};
+    if (via.empty() || node_s.empty() || index_s.empty() || !from_hex(chain_s, chain.bytes.data(), 32)) {
+        std::cerr << "Usage: bc proof fetch --chain HEX --node N --index I --via URL [--epoch E] [-o FILE]\n";
+        return 1;
+    }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    std::string why;
+    const auto r = cut_round_asked(via, argc, argv, &why);
+    if (!r) { std::cerr << "proof fetch: " << why << "\n"; return 1; }
+    const auto [status, body] = cut_get(via, "/cut/" + std::to_string(r->period) + "/" +
+                                                 std::to_string(r->epoch) + "/proof/" + chain_s + "/" +
+                                                 node_s + "/" + index_s);
+    if (status != 200) { std::cerr << "proof fetch: " << cut_error(status, body) << "\n"; return 1; }
+    const std::vector<uint8_t> bytes(body.begin(), body.end());
+    try { (void)Serializer::decode_chain_proof(bytes.data(), bytes.size()); }
+    catch (const std::exception& e) { std::cerr << "proof fetch: the answer does not read: " << e.what() << "\n"; return 1; }
+    const std::string out = out_flag(argc, argv).empty()
+        ? "proof-" + chain_s.substr(0, 16) + "-" + node_s + "-" + index_s + ".cbor"
+        : out_flag(argc, argv);
+    write_bytes(out, bytes);
+    std::cout << "proof of block #" << index_s << " of branch " << node_s << " of chain "
+              << chain_s.substr(0, 16) << "… to round " << r->epoch << ": " << out
+              << " — check it: bc proof verify " << out << "\n";
+    return 0;
+}
+
+// bc proof verify FILE [--via URL | --root HEX --count N]
+// The root: the flags; else my kept path of that round; else the aggregator's.
+static int cmd_proof_verify(const fs::path& data_dir, int argc, char** argv) {
+    const auto pos = get_positionals(argc, argv);
+    if (pos.size() < 3) {
+        std::cerr << "Usage: bc proof verify FILE [--via URL | --root HEX --count N]\n";
+        return 1;
+    }
+    std::ifstream f(pos[2], std::ios::binary);
+    if (!f) { std::cerr << "cannot read " << pos[2] << "\n"; return 1; }
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    ChainProof p;
+    try { p = Serializer::decode_chain_proof(bytes.data(), bytes.size()); }
+    catch (const std::exception& e) {
+        std::cout << "does NOT check: the file does not read as a chain proof (" << e.what() << ")\n";
+        return 1;
+    }
+    Context ctx(data_dir, parse_leaf_index(argc, argv));
+    const auto via = flag_val(argc, argv, "--via");
+    KeyedRec root;
+    std::string root_from;
+    const auto root_s = flag_val(argc, argv, "--root");
+    if (!root_s.empty()) {
+        if (!from_hex(root_s, root.hash.bytes.data(), 32)) { std::cerr << "--root: 64 hex digits\n"; return 1; }
+        root.count = std::stoull(flag_val(argc, argv, "--count", "0"));
+        root_from  = "as given";
+    } else if (const auto kept = find_cut_path(data_dir, p.period, p.epoch)) {
+        root      = kept->root;
+        root_from = "from my own kept path of that round";
+    } else if (!via.empty()) {
+        std::string why;
+        const auto r = fetch_cut_round(via, p.period, p.epoch, &why);
+        if (!r) { std::cerr << "proof verify: " << why << "\n"; return 1; }
+        root      = r->root;
+        root_from = "from " + via;
+    } else {
+        std::cerr << "proof verify: no root of round " << p.epoch << " to check against — give "
+                     "--root HEX --count N, keep your own path of that round (bc cut path), or --via URL\n";
+        return 1;
+    }
+    std::cout << "block #" << p.block.address.block_index << " of branch " << p.block.address.node_index
+              << " of chain " << to_hex(p.block.address.user_id.bytes).substr(0, 16) << "…, "
+              << to_hex(Crypto::hash_block(p.block).bytes).substr(0, 16) << "…\n";
+    std::cout << "round " << p.epoch << " (period " << p.period << " s): root "
+              << to_hex(root.hash.bytes).substr(0, 16) << "…, " << root.count << " chain(s) — "
+              << root_from << "\n";
+    const ChainProofResult r = ChainProofCheck::verify(p, root);
+    if (!r.ok()) {
+        std::cout << "does NOT check: " << ChainProofCheck::failure_text(r.failure) << "\n";
+        return 1;
+    }
+    const auto signature = [&](bool attached, const Block& b) -> std::string {
+        if (attached) return "checked by the key path in the proof";
+        if (via.empty()) return "not attached, not checked (give --via to check it)";
+        return signed_by_branch(ctx, via, b) ? "checked by the branch's key path from " + via
+                                             : "does NOT check by the branch's key path from " + via;
+    };
+    const std::string sum_sig = signature(r.summary_signature_checked, p.summary);
+    const std::string blk_sig = signature(r.block_signature_checked, p.block);
+    std::cout << "it checks: the block → its branch's blocks root → summary #"
+              << p.summary.address.block_index << " of branch " << p.summary.address.node_index
+              << " → the round's root\n";
+    std::cout << "  the summary's signature: " << sum_sig << "\n";
+    std::cout << "  the block's signature:   " << blk_sig << "\n";
+    std::cout << "what it shows: a block with this hash stood in its author's branch when the "
+                 "author wrote the summary, and the summary came into round " << p.epoch
+              << " — the block existed by the round's close\n";
+    std::cout << "what it does not show: that the block has force — revocation, the owner's line, "
+                 "forks, a deal's window are judged by the old rules (blockchain.md §6.7)\n";
+    const bool bad = sum_sig.rfind("does NOT", 0) == 0 || blk_sig.rfind("does NOT", 0) == 0;
+    return bad ? 1 : 0;
 }
 
 // bc cut path --via URL [--epoch E] [--period P]
@@ -12717,6 +12987,17 @@ The cut — one root over the summaries of every chain in a round (sync.md §13)
     [--history]                        on the unbacked share; what the summaries
     [--min-acceptors N]                confirm; --history: the share of sampled
     [--min-holders N]                  chains with a history (by the footprint)
+
+The chain proof — a block to the planetary hash of a round (sync.md §13.9):
+  proof make --block HASH          The proof of an own block: the block → its branch's
+    [--epoch E] [--via URL]            blocks root → my summary → the round's root,
+    [-o FILE]                          by my kept path of the round (or --via's)
+  proof fetch --chain HEX          Another chain's block proved by the aggregator
+    --node N --index I --via URL       to a round's root, into FILE
+    [--epoch E] [-o FILE]
+  proof verify FILE                Check a proof by a round's root: given, from my
+    [--via URL | --root HEX            kept path of that round, or the aggregator's;
+     --count N]                        says what it shows and what it does not
   cut path --via URL [--epoch E]   Fetch my path to the round's root, check it
                                        (path, window, signature), keep it in
                                        cuts/<P>/<E>.path; or check my absence
@@ -12981,6 +13262,9 @@ int main(int argc, char** argv) {
         else if (cmd == "cut"       && subcmd == "path")    return cmd_cut_path(data_dir, argc, argv);
         else if (cmd == "cut"       && subcmd == "verify")  return cmd_cut_verify(data_dir, argc, argv);
         else if (cmd == "cut"       && subcmd == "audit")   return cmd_cut_audit(data_dir, argc, argv);
+        else if (cmd == "proof"     && subcmd == "make")    return cmd_proof_make(data_dir, argc, argv);
+        else if (cmd == "proof"     && subcmd == "fetch")   return cmd_proof_fetch(data_dir, argc, argv);
+        else if (cmd == "proof"     && subcmd == "verify")  return cmd_proof_verify(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "write")   return cmd_summary_write(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "show")    return cmd_summary_show(data_dir, argc, argv);
         else if (cmd == "summary"   && subcmd == "prove")   return cmd_summary_prove(data_dir, argc, argv);

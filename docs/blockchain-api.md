@@ -572,6 +572,51 @@ static SummaryProof             decode_summary_proof (const uint8_t* data, size_
 
 ---
 
+## 8в. `ChainProof` — сквозное доказательство
+
+От блока до общепланетарного хеша круга (`sync.md §13.9`); заголовок — `chain_proof.h`.
+
+```cpp
+struct ChainProof {
+    Block                  block;        // доказываемый блок
+    MerkleTree::Proof      in_branch;    // (1) блок → blocks_root его ветки
+    BranchState            branch;       //     состояние ветки в сводке
+    KeyedProof             in_person;    // (2) ветка → корень сводки
+    Block                  summary;      //     блок SUMMARY
+    KeyedProof             in_cut;       // (3) сводка → корень круга
+    uint64_t               period, epoch;
+    std::optional<KeyPath> summary_path; // путь ключа ветки сводки
+    std::optional<KeyPath> block_path;   // путь ключа ветки блока
+};
+
+enum class ChainProofFailure {           // первая неудачная ступень
+    none, not_a_summary, other_chain, other_branch, newer_than_summary,
+    branch_mismatch, person_mismatch, outside_window, cut_mismatch,
+    summary_path_bad, summary_signature_bad, block_path_bad, block_signature_bad,
+};
+
+struct ChainProofResult {
+    ChainProofFailure failure;
+    bool summary_signature_checked;      // путь приложен и сошёлся
+    bool block_signature_checked;
+    bool ok() const noexcept;
+};
+
+class ChainProofCheck {
+public:
+    // По шагам, без сети и хранилища; первая неудача — причина.
+    static ChainProofResult verify(const ChainProof& proof, const KeyedRec& round_root) noexcept;
+    static const char* failure_text(ChainProofFailure f) noexcept;
+    // Числа отсечки, нужные ядру для ступени (3): H(0x05 ‖ root_pubkey) и окно [E·P, (E+1)·P).
+    static Hash cut_key(const UserId& chain) noexcept;
+    static bool cut_window(uint64_t period, uint64_t epoch, Timestamp& from, Timestamp& to) noexcept;
+};
+```
+
+`Serializer::encode(const ChainProof&)` и `Serializer::decode_chain_proof` — CBOR-массив из десяти значений; лишние байты — `SerializationError`.
+
+---
+
 ## 9. `IStorage` / `LmdbStorage` — хранилище
 
 ### 9.1. Интерфейс `IStorage`
@@ -983,6 +1028,13 @@ public:
     //          InvalidArgumentError (не сводка; ветки в сводке нет),
     //          ChainIntegrityError (ведомость не даёт корня сводки)
     SummaryProof prove_branch(const BlockAddress& summary_at, NodeIndex node) const;
+    // Ступень (1) сквозного доказательства (sync.md §13.9): путь Меркла своего
+    // блока в дереве над блоками его ветки 0 … tip_index, как их называет сводка.
+    // Бросает: BlockNotFoundError (нет блока, сводки или ведомости),
+    //          InvalidArgumentError (не сводка цепи; ветки в ней нет; блок новее сводки),
+    //          ChainIntegrityError (блоки здесь не дают корня сводки)
+    MerkleTree::Proof prove_block(const BlockAddress& block_at,
+                                  const BlockAddress& summary_at) const;
 
     // ─── Чтение ───────────────────────────────────────────────────────────
 
@@ -1104,6 +1156,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now(), merged);
 
 ## 17. История изменений
 
+- **v0.15** — сквозное доказательство (решение участника 2026-11-14, `sync.md §13.9`): `ChainProof`, `ChainProofFailure`, `ChainProofResult`, `ChainProofCheck` (раздел 8в), кодек в `Serializer`, `Blockchain::prove_block`.
 - **v0.14** — `Crypto::random_below` для выборочной проверки отсечки (решение участника 2026-11-14, `sync.md §13.7`).
 - **v0.13** — сводка человека (решение участника 2026-11-14, `blockchain.md §5.6`): `BlockType::SUMMARY`, `BranchState`, `SeenCut`, `SummaryRef`, `SummaryPayload` (раздел 5.10; `KeyedRec` переехал в `types.h`); `Summary`, `SummaryProof` и их кодек (раздел 8б); `IStorage::put_summary_manifest`, `IStorage::get_summary_manifest`, таблица `summaries`; `Blockchain::branch_states`, `Blockchain::write_summary`, `Blockchain::last_summary`, `Blockchain::prove_branch`.
 - **v0.12** — дерево по ключам (решение участника 2026-11-14, `blockchain.md §5.5`): `KeyedTree`, `KeyedRec`, `KeyedEntry`, `KeyedProof`, `KeyedAbsence` (раздел 8а); кодек узла, пути и отсутствия в `Serializer`.

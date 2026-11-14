@@ -11,6 +11,7 @@
 #include "revocation.h"
 #include "merge_session.h"
 #include "summary.h"
+#include "chain_proof.h"
 
 #include <functional>
 #include <vector>
@@ -166,6 +167,15 @@ public:
     //         InvalidArgumentError (not a summary; the branch is not in it),
     //         ChainIntegrityError (the kept manifest does not give its root).
     SummaryProof prove_branch(const BlockAddress& summary_at, NodeIndex node) const;
+
+    // Step (1) of the chain proof (sync.md §13.9): the Merkle path of the own
+    // block at `block_at` in the tree over its branch's blocks 0 … tip_index as
+    // the summary at `summary_at` names them.
+    // Throws: BlockNotFoundError (no such block, summary, or manifest),
+    //         InvalidArgumentError (not a summary of the chain; the branch is not
+    //         in it; the block is newer than the summary),
+    //         ChainIntegrityError (the blocks here do not give the summary's root).
+    MerkleTree::Proof prove_block(const BlockAddress& block_at, const BlockAddress& summary_at) const;
 
     // ── Reading ───────────────────────────────────────────────────────────────
 

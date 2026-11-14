@@ -14,6 +14,7 @@ add_library(blockchain
     src/merkle.cpp
     src/keyed_tree.cpp
     src/summary.cpp
+    src/chain_proof.cpp
     src/merge_snapshot.cpp
     src/fraud.cpp
     src/storage.cpp
@@ -54,6 +55,7 @@ add_executable(blockchain_tests
     tests/test_merkle.cpp
     tests/test_keyed_tree.cpp
     tests/test_summary.cpp
+    tests/test_chain_proof.cpp
     tests/test_merge_snapshot.cpp
     tests/test_fraud.cpp
     tests/test_storage.cpp

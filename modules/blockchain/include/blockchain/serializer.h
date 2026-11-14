@@ -7,6 +7,7 @@
 #include "key_path.h"
 #include "keyed_tree.h"
 #include "summary.h"
+#include "chain_proof.h"
 #include <cstdint>
 #include <vector>
 
@@ -48,6 +49,10 @@ public:
     static std::vector<uint8_t> encode(const BranchState& state);
     static std::vector<uint8_t> encode_manifest(const std::vector<BranchState>& manifest);
     static std::vector<uint8_t> encode(const SummaryProof& proof);
+    // The chain proof (sync.md §13.9): [block, Merkle path, branch state,
+    // path in the person's tree, summary, path in the round, period, epoch,
+    // summary key path | null, block key path | null].
+    static std::vector<uint8_t> encode(const ChainProof& proof);
 
     // Deserialize from CBOR. Throws: SerializationError on malformed input.
     static Node          decode_node         (const uint8_t* data, size_t len);
@@ -68,6 +73,7 @@ public:
     static BranchState   decode_branch_state (const uint8_t* data, size_t len);
     static std::vector<BranchState> decode_manifest(const uint8_t* data, size_t len);
     static SummaryProof  decode_summary_proof(const uint8_t* data, size_t len);
+    static ChainProof    decode_chain_proof  (const uint8_t* data, size_t len);
 };
 
 } // namespace blockchain

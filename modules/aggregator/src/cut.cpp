@@ -3,6 +3,7 @@
 #include <blockchain/crypto.h>
 #include <blockchain/errors.h>
 #include <blockchain/serializer.h>
+#include <blockchain/summary.h>
 #include <sync/cut.h>
 #include <sync/wire_cbor.h>
 
@@ -137,6 +138,89 @@ Cut decode_cut(uint64_t period, uint64_t epoch, const std::vector<uint8_t>& byte
     if (cut_tree(out).root() != out.root)
         throw SerializationError("cut: the leaves kept do not give the root kept");
     return out;
+}
+
+ManifestAdmission admit_summary_manifest(AggregatorStorage& storage, const Hash& summary,
+                                         const std::vector<uint8_t>& bytes) {
+    if (bytes.size() > kSummaryManifestMax) return ManifestAdmission::too_large;
+    const auto block = storage.get_block_by_hash(summary);
+    if (!block) return ManifestAdmission::unknown_summary;
+    if (block->type != BlockType::SUMMARY) return ManifestAdmission::rejected;
+    try {
+        const auto manifest = Serializer::decode_manifest(bytes.data(), bytes.size());
+        const SummaryPayload p =
+            Serializer::decode_summary_payload(block->payload.data(), block->payload.size());
+        if (Summary::state_of(manifest) != p.state) return ManifestAdmission::rejected;
+    } catch (const std::exception&) {
+        return ManifestAdmission::rejected;
+    }
+    if (storage.put_summary_manifest(summary, bytes)) return ManifestAdmission::stored;
+    return ManifestAdmission::known;
+}
+
+std::optional<blockchain::ChainProof> assemble_chain_proof(
+    const AggregatorStorage& storage, const BranchKeys& keys, const Cut& cut,
+    const blockchain::KeyedTree& tree, const UserId& chain, NodeIndex node, BlockIndex index,
+    std::string& why) {
+    const Hash key = cut_key(chain);
+    const std::vector<uint8_t> k(key.bytes.begin(), key.bytes.end());
+    auto in_cut = tree.prove(k);
+    if (!in_cut) {
+        why = "the chain is not in round " + std::to_string(cut.epoch);
+        return std::nullopt;
+    }
+    const auto leaf = std::lower_bound(cut.leaves.begin(), cut.leaves.end(), key,
+                                       [](const CutLeaf& l, const Hash& h) { return l.key.bytes < h.bytes; });
+    const auto summary = storage.get_block_by_hash(leaf->summary);
+    if (!summary) { why = "the round's summary of the chain is missing here"; return std::nullopt; }
+    const auto bytes = storage.get_summary_manifest(leaf->summary);
+    if (!bytes) {
+        why = "no manifest of the chain's summary here: its author puts it with POST /summaries/<hash>";
+        return std::nullopt;
+    }
+    const auto manifest = Serializer::decode_manifest(bytes->data(), bytes->size());
+    const auto st = std::find_if(manifest.begin(), manifest.end(),
+                                 [&](const BranchState& b) { return b.node == node; });
+    if (st == manifest.end()) {
+        why = "branch " + std::to_string(node) + " is not in the chain's summary";
+        return std::nullopt;
+    }
+    if (index > st->tip_index) {
+        why = "block #" + std::to_string(index) + " is newer than the summary (its tip of branch " +
+              std::to_string(node) + " is #" + std::to_string(st->tip_index) + "): it goes into a later round";
+        return std::nullopt;
+    }
+    std::vector<Hash> leaves;
+    std::optional<Block> block;
+    for (BlockIndex i = 0; i <= st->tip_index; ++i) {
+        const auto b = storage.get_block({chain, node, i});
+        if (!b) {
+            why = "the blocks of branch " + std::to_string(node) + " up to the summary's #" +
+                  std::to_string(st->tip_index) + " are not all here (#" + std::to_string(i) + " is missing)";
+            return std::nullopt;
+        }
+        leaves.push_back(MerkleTree::leaf_hash(ExternalRef{b->address, Crypto::hash_block(*b)}));
+        if (i == index) block = b;
+    }
+    if (MerkleTree::root(leaves) != st->blocks_root) {
+        why = "the blocks of branch " + std::to_string(node) + " here are not the ones the summary names";
+        return std::nullopt;
+    }
+    blockchain::ChainProof p;
+    p.block     = *block;
+    p.in_branch = MerkleTree::make_proof(leaves, index);
+    p.branch    = *st;
+    std::vector<blockchain::KeyedEntry> entries;
+    for (const BranchState& b : manifest) entries.push_back(Summary::branch_entry(b));
+    const blockchain::KeyedTree person(std::move(entries), Summary::kKeyBits);
+    p.in_person = *person.prove(Summary::branch_entry(*st).key);
+    p.summary   = *summary;
+    p.in_cut    = std::move(*in_cut);
+    p.period    = cut.period;
+    p.epoch     = cut.epoch;
+    p.summary_path = keys.path(chain, summary->address.node_index, &storage);
+    p.block_path   = keys.path(chain, node, &storage);
+    return p;
 }
 
 } // namespace aggregator

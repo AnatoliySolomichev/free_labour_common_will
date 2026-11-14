@@ -356,6 +356,35 @@ SummaryProof Blockchain::prove_branch(const BlockAddress& summary_at, NodeIndex 
     return SummaryProof{*it, std::move(*path)};
 }
 
+MerkleTree::Proof Blockchain::prove_block(const BlockAddress& block_at,
+                                          const BlockAddress& summary_at) const {
+    (void)storage_.get_block(block_at);                          // BlockNotFoundError
+    const Block s = storage_.get_block(summary_at);
+    if (s.type != BlockType::SUMMARY || !(summary_at.user_id == block_at.user_id))
+        throw InvalidArgumentError("prove_block: block #" + std::to_string(summary_at.block_index) +
+                                   " is not a summary of the block's chain");
+    const auto manifest = storage_.get_summary_manifest(summary_at);
+    if (!manifest.has_value()) throw BlockNotFoundError(summary_at);
+    const auto it = std::find_if(manifest->begin(), manifest->end(), [&](const BranchState& b) {
+        return b.node == block_at.node_index;
+    });
+    if (it == manifest->end())
+        throw InvalidArgumentError("prove_block: branch " + std::to_string(block_at.node_index) +
+                                   " is not in this summary");
+    if (block_at.block_index > it->tip_index)
+        throw InvalidArgumentError("prove_block: block #" + std::to_string(block_at.block_index) +
+                                   " is newer than the summary: it goes into a later round");
+    std::vector<Hash> leaves;
+    leaves.reserve(static_cast<std::size_t>(it->tip_index) + 1);
+    for (BlockIndex i = 0; i <= it->tip_index; ++i) {
+        const Block b = storage_.get_block({block_at.user_id, block_at.node_index, i});
+        leaves.push_back(MerkleTree::leaf_hash(ExternalRef{b.address, Crypto::hash_block(b)}));
+    }
+    if (MerkleTree::root(leaves) != it->blocks_root)
+        throw ChainIntegrityError("prove_block: the blocks here do not give the summary's root");
+    return MerkleTree::make_proof(leaves, block_at.block_index);
+}
+
 PublicKey Blockchain::effective_working_pubkey(const UserId& user_id,
                                                NodeIndex node_index) const {
     // Rotations and replacement blocks alike (blockchain.md §6.6, blockchain.md §6.7 rule 9).

@@ -24,7 +24,10 @@
 #      линию хозяина: в круг она не входит;
 #   8. выборочная проверка (bc cut audit) честного круга проходит и называет
 #      границу; по второму кругу таблица признания показывает подтверждения
-#      первого с тем же корнем (sync.md §13.7, sync.md §13.8).
+#      первого с тем же корнем (sync.md §13.7, sync.md §13.8);
+#   9. сквозное доказательство (sync.md §13.9): Анна доказывает свой блок до
+#      корня круга, Борис проверяет его по корню из своего сохранённого пути,
+#      Егор — доказательство, собранное агрегатором; изменённый файл не проходит.
 #
 # Самодостаточно: два агрегатора на своих портах, временная папка, уборка.
 #
@@ -37,6 +40,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD="${BUILD:-$here/../../build}"
+BUILD="$(cd "$BUILD" && pwd)"          # сцены заходят в свою папку: путь — абсолютный
 BC="$BUILD/modules/cli/bc"
 AGG="$BUILD/modules/aggregator/aggregator_server"
 for bin in "$BC" "$AGG"; do
@@ -153,6 +157,28 @@ check "лист Бориса — его первая сводка, не втор
       "$(sed -n 's/^my leaf: summary #\([0-9]*\).*/\1/p' <<<"$OUT")" "$BORIS_FIRST"
 OUT="$(run anna cut verify --chain "$ZHENYA" --via "$VIA")"; printf '%s\n' "$OUT" | tail -1 | show
 check "сводка вора в круг не вошла" "$(count "$OUT" 'is not in round')" "1"
+
+# ── 9. Сквозное доказательство ───────────────────────────────────────────────
+hr "9. Анна доказывает свой первый блок до корня круга $E; Борис и Егор проверяют"
+ANNA="$(chain_of anna)"
+ANNA_FIRST="$(bcx anna list | head -1 | sed -n 's/.*hash:\([0-9a-f]*\).*/\1/p')"
+OUT="$(cd "$work" && run anna proof make --block "$ANNA_FIRST" -o anna.proof)"; printf '%s\n' "$OUT" | show
+OUT="$(cd "$work" && run boris proof verify anna.proof)"; printf '%s\n' "$OUT" | sed -n '2,5p' | show
+check "Борис проверил по корню из своего пути" "$(count "$OUT" 'from my own kept path of that round')" "1"
+check "доказательство сходится, подписи проверены" \
+      "$(count "$OUT" 'checked by the key path in the proof')" "2"
+OUT="$(cd "$work" && run egor proof fetch --chain "$ANNA" --node $LEAF --index 0 --via "$VIA" -o fetched.proof)"
+OUT="$(cd "$work" && run egor proof verify fetched.proof --via "$VIA")"
+check "Егор — без цепи Анны и дерева круга — проверил доказательство от агрегатора" \
+      "$(count "$OUT" '^it checks')" "1"
+python3 - "$work/anna.proof" "$work/broken.proof" <<'PY'
+import sys
+b = bytearray(open(sys.argv[1], 'rb').read())
+b[60] ^= 1
+open(sys.argv[2], 'wb').write(b)
+PY
+OUT="$(cd "$work" && run boris proof verify broken.proof)"; printf '%s\n' "$OUT" | tail -1 | show
+check "изменённый файл не проходит" "$(count "$OUT" 'does NOT check')" "1"
 
 # ── 5. Сосед ─────────────────────────────────────────────────────────────────
 hr "5. второй агрегатор — тот же корень"

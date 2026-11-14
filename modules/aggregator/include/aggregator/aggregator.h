@@ -194,6 +194,13 @@ public:
     // The last round of this period closed here, if any.
     std::optional<uint64_t> last_cut_epoch(uint64_t period) const;
 
+    // Manifests of summaries (sync.md §13.10): keyed by the summary's hash,
+    // the CBOR list of branch states as it came. What may come is decided by
+    // admit_summary_manifest (cut.h). First write wins. Throws: StorageError.
+    bool put_summary_manifest(const Hash& summary, const std::vector<uint8_t>& bytes);
+    std::optional<std::vector<uint8_t>> get_summary_manifest(const Hash& summary) const;
+    std::vector<Hash> all_summary_manifest_hashes() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

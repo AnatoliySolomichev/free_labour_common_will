@@ -81,6 +81,7 @@ struct AggregatorStorage::Impl {
     MDB_dbi  dbi_frk_br = 0; // branch_rival: chain(32)‖node(4) → the rival's block_hash
     MDB_dbi  dbi_kp_ord = 0; // keypath_order: signing_key‖hash(bytes) → seq(8); 0x00 → the last seq
     MDB_dbi  dbi_cut    = 0; // cuts: be64(period)‖be64(epoch) → a closed round (sync.md §13.3)
+    MDB_dbi  dbi_sum    = 0; // summary_manifests: summary hash → its manifest (sync.md §13.10)
 };
 
 // ── Constructor / Destructor ──────────────────────────────────────────────────
@@ -116,7 +117,8 @@ AggregatorStorage::AggregatorStorage(std::filesystem::path db_path)
         (rc = mdb_dbi_open(txn, "forks",       MDB_CREATE, &impl_->dbi_fork))  != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "branch_rival", MDB_CREATE, &impl_->dbi_frk_br)) != MDB_SUCCESS ||
         (rc = mdb_dbi_open(txn, "keypath_order", MDB_CREATE, &impl_->dbi_kp_ord)) != MDB_SUCCESS ||
-        (rc = mdb_dbi_open(txn, "cuts",        MDB_CREATE, &impl_->dbi_cut))   != MDB_SUCCESS) {
+        (rc = mdb_dbi_open(txn, "cuts",        MDB_CREATE, &impl_->dbi_cut))   != MDB_SUCCESS ||
+        (rc = mdb_dbi_open(txn, "summary_manifests", MDB_CREATE, &impl_->dbi_sum)) != MDB_SUCCESS) {
         mdb_txn_abort(txn);
         throw StorageError(std::string("mdb_dbi_open: ") + mdb_strerror(rc));
     }
@@ -716,6 +718,19 @@ std::optional<uint64_t> AggregatorStorage::last_cut_epoch(uint64_t period) const
     mdb_cursor_close(cur);
     mdb_txn_abort(txn);
     return out;
+}
+
+bool AggregatorStorage::put_summary_manifest(const Hash& summary,
+                                             const std::vector<uint8_t>& bytes) {
+    return put_opaque(impl_->env, impl_->dbi_sum, summary, bytes, "put_summary_manifest");
+}
+
+std::optional<std::vector<uint8_t>> AggregatorStorage::get_summary_manifest(const Hash& summary) const {
+    return get_opaque(impl_->env, impl_->dbi_sum, summary, "get_summary_manifest");
+}
+
+std::vector<Hash> AggregatorStorage::all_summary_manifest_hashes() const {
+    return all_keys(impl_->env, impl_->dbi_sum, "all_summary_manifests");
 }
 
 std::optional<Timestamp> AggregatorStorage::block_arrival(const Hash& block_hash) const {

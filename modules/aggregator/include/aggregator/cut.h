@@ -1,16 +1,19 @@
 #pragma once
 
-// The cut (sync.md §13): the aggregator builds a keyed tree (blockchain.md
-// §5.5) over the summaries of one round as it builds any of its views — the
-// leaves are ordinary blocks it already carries — and signs nothing
-// (sync.md §1). The reader checks its own path and samples.
+// The cut (sync.md §13): the aggregator builds a keyed tree
+// (blockchain.md §5.5) over the summaries of one round as it builds any of its
+// views — the leaves are ordinary blocks it already carries — and signs
+// nothing (sync.md §1). The reader checks its own path and samples.
 
 #include "aggregator.h"
 #include "branch_keys.h"
 
+#include <blockchain/chain_proof.h>
 #include <blockchain/keyed_tree.h>
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace aggregator {
@@ -52,5 +55,33 @@ blockchain::KeyedTree cut_tree(const Cut& cut);
 // CBOR [closed_at, root, [[key, summary, chain] …]]. Throws: SerializationError.
 std::vector<uint8_t> encode_cut(const Cut& cut);
 Cut decode_cut(uint64_t period, uint64_t epoch, const std::vector<uint8_t>& bytes);
+
+// ── The manifest of a summary (sync.md §13.10) ────────────────────────────────
+
+// Taken only when the summary block is here and the tree over the manifest's
+// entries gives that block's root: nobody can lay down another chain's list,
+// or a wrong one, and nobody needs to take the aggregator's word for one.
+enum class ManifestAdmission {
+    stored,            // 200
+    known,             // 200: the same list is here already
+    too_large,         // 413: past kSummaryManifestMax — a case for splitting lists, not a higher cap
+    unknown_summary,   // 404: no such summary block here
+    rejected,          // 400: not a summary, does not read, does not give the root
+};
+constexpr std::size_t kSummaryManifestMax = 64 * 1024;   // about 800 branches
+
+ManifestAdmission admit_summary_manifest(AggregatorStorage& storage, const Hash& summary,
+                                         const std::vector<uint8_t>& bytes);
+
+// ── The chain proof (sync.md §13.9) ───────────────────────────────────────────
+
+// A block of another chain proved to the round's root, from the round's leaf,
+// the summary's manifest and the branch's blocks here, with the key paths the
+// door knows. nullopt and `why` in words: the chain is not in the round, no
+// manifest, the block is newer than the summary, the blocks here fall short.
+std::optional<blockchain::ChainProof> assemble_chain_proof(
+    const AggregatorStorage& storage, const BranchKeys& keys, const Cut& cut,
+    const blockchain::KeyedTree& tree, const UserId& chain, NodeIndex node, BlockIndex index,
+    std::string& why);
 
 } // namespace aggregator

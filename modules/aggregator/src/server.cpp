@@ -532,6 +532,45 @@ void cbor_body(httplib::Response& res, const std::vector<uint8_t>& bytes) {
 void AggregatorServer::setup_routes() {
     auto& svr = impl_->svr;
 
+    // ── Manifests of summaries (sync.md §13.10) ───────────────────────────────
+    // A summary's author puts the list of its branch states beside the block;
+    // it is taken only when the block is here and the list gives its root.
+    svr.Get("/summaries/manifest", [this](const httplib::Request&, httplib::Response& res) {
+        const auto hashes = storage_.all_summary_manifest_hashes();
+        std::string body = "{\"hashes\":[";
+        for (std::size_t i = 0; i < hashes.size(); ++i)
+            body += std::string(i ? "," : "") + "\"" + to_hex(hashes[i].bytes) + "\"";
+        body += "]}";
+        res.set_content(body, "application/json");
+    });
+    svr.Post("/summaries/:hash", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto h = hex_to_hash(req.path_params.at("hash"));
+        if (!h) { json_error(res, 400, "a summary hash is 64 hex digits"); return; }
+        switch (admit_summary_manifest(storage_, *h, {req.body.begin(), req.body.end()})) {
+            case ManifestAdmission::stored:
+            case ManifestAdmission::known:
+                res.set_content("{\"ok\":true}", "application/json");
+                return;
+            case ManifestAdmission::too_large:
+                json_error(res, 413, "the list is past " + std::to_string(kSummaryManifestMax) +
+                                     " bytes: a case for splitting lists, not for a higher cap");
+                return;
+            case ManifestAdmission::unknown_summary:
+                json_error(res, 404, "no such summary block here: upload the block first");
+                return;
+            case ManifestAdmission::rejected:
+                json_error(res, 400, "the list does not give the summary's root");
+                return;
+        }
+    });
+    svr.Get("/summaries/:hash", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto h = hex_to_hash(req.path_params.at("hash"));
+        if (!h) { json_error(res, 400, "a summary hash is 64 hex digits"); return; }
+        const auto bytes = storage_.get_summary_manifest(*h);
+        if (!bytes) { json_error(res, 404, "no list of that summary here"); return; }
+        cbor_body(res, *bytes);
+    });
+
     // ── The cut (sync.md §13.4) ───────────────────────────────────────────────
     // A round closes by the aggregator's clock, (E+1)·P + G; a request after
     // that time closes it, as the sync loop does. Nothing here is signed: the
@@ -665,6 +704,30 @@ void AggregatorServer::setup_routes() {
         }
         cbor_body(res, chainsync::encode_node_answer(a));
     };
+    // The chain proof of a block (sync.md §13.9): from the round's leaf, the
+    // summary's manifest and the branch's blocks here, with the key paths.
+    svr.Get("/cut/:p/:e/proof/:chain/:node/:index", [this, cut_of](const httplib::Request& req,
+                                                                   httplib::Response& res) {
+        const auto st = cut_of(req, res);
+        if (!st) return;
+        const auto ch = hex_to_hash(req.path_params.at("chain"));
+        uint64_t node = 0, index = 0;
+        if (!ch || !parse_u64(req.path_params.at("node"), node) ||
+            !parse_u64(req.path_params.at("index"), index) || node > 0xFFFF'FFFEu ||
+            index > 0xFFFF'FFFEu) {
+            json_error(res, 400, "a chain is 64 hex digits, a branch and a block are numbers");
+            return;
+        }
+        UserId chain{};
+        chain.bytes = ch->bytes;
+        std::string why;
+        const auto proof = assemble_chain_proof(storage_, keys_, st->cut, st->tree, chain,
+                                                static_cast<NodeIndex>(node),
+                                                static_cast<BlockIndex>(index), why);
+        if (!proof) { json_error(res, 404, why); return; }
+        cbor_body(res, Serializer::encode(*proof));
+    });
+
     svr.Get("/cut/:p/:e/node", [cut_node](const httplib::Request& req, httplib::Response& res) {
         cut_node(req, res, "");
     });
@@ -3138,6 +3201,19 @@ void AggregatorServer::sync_with_peer(const std::string& peer_url) {
                 if (landed != Landed::duplicate && landed != Landed::branch_forked) ++pulled;
             } catch (...) {}
         }
+    }
+
+    // 8. Manifests of summaries (sync.md §13.10): through the same door as an
+    // upload — the summary block here, the list giving its root.
+    for (const Hash& sh : manifest_hashes("/summaries/manifest")) {
+        if (storage_.get_summary_manifest(sh)) continue;
+        auto res = cli.Get("/summaries/" + to_hex(sh.bytes));
+        if (!res || res->status != 200) continue;
+        try {
+            if (admit_summary_manifest(storage_, sh, {res->body.begin(), res->body.end()}) ==
+                ManifestAdmission::stored)
+                ++gossiped;
+        } catch (...) {}
     }
 
     if (pulled > 0 || gossiped > 0)

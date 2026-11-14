@@ -1,6 +1,7 @@
 #include "sync/cut.h"
 #include "sync/wire_cbor.h"
 
+#include <blockchain/chain_proof.h>
 #include <blockchain/crypto.h>
 #include <blockchain/errors.h>
 #include <blockchain/serializer.h>
@@ -28,7 +29,6 @@ using blockchain::UserId;
 
 namespace {
 
-constexpr uint8_t     kChainTag = 0x05;   // blockchain.md §10: the key of a chain in the cut
 constexpr std::size_t kKeyBits  = 256;
 
 constexpr uint8_t kFalse = 0xF4;
@@ -55,14 +55,9 @@ KeyedRec rec_item(wire::CborReader& r) {
 
 } // namespace (anonymous)
 
+// One definition with the core's, which checks step (3) of a chain proof.
 bool cut_window(CutId cut, Timestamp& from, Timestamp& to) noexcept {
-    constexpr uint64_t kMax = static_cast<uint64_t>(std::numeric_limits<Timestamp>::max());
-    if (cut.period == 0 || cut.epoch >= kMax / cut.period) return false;
-    const uint64_t lo = cut.epoch * cut.period;
-    if (lo > kMax - cut.period) return false;
-    from = static_cast<Timestamp>(lo);
-    to   = static_cast<Timestamp>(lo + cut.period);
-    return true;
+    return blockchain::ChainProofCheck::cut_window(cut.period, cut.epoch, from, to);
 }
 
 uint64_t cut_epoch_of(Timestamp t, uint64_t period) noexcept {
@@ -81,12 +76,7 @@ const char* cut_check_text(CutCheck c) noexcept {
     return "unknown";
 }
 
-Hash cut_key(const UserId& chain) noexcept {
-    std::array<uint8_t, 33> buf{};
-    buf[0] = kChainTag;
-    std::copy(chain.bytes.begin(), chain.bytes.end(), buf.begin() + 1);
-    return Crypto::hash(buf.data(), buf.size());
-}
+Hash cut_key(const UserId& chain) noexcept { return blockchain::ChainProofCheck::cut_key(chain); }
 
 KeyedEntry cut_entry(const UserId& chain, const Block& summary) {
     const Hash k = cut_key(chain);

@@ -824,6 +824,42 @@ std::vector<uint8_t> Serializer::encode_manifest(const std::vector<BranchState>&
     Buf out; enc_manifest(out, manifest); return out;
 }
 
+std::vector<uint8_t> Serializer::encode(const ChainProof& p) {
+    Buf out;
+    w_arr(out, 10);
+    enc_block(out, p.block);
+    enc_merkle_proof(out, p.in_branch);
+    enc_branch_state(out, p.branch);
+    enc_keyed_recs(out, p.in_person.siblings);
+    enc_block(out, p.summary);
+    enc_keyed_recs(out, p.in_cut.siblings);
+    w_uint(out, p.period);
+    w_uint(out, p.epoch);
+    for (const auto* path : {&p.summary_path, &p.block_path}) {
+        if (*path) enc_key_path(out, **path);
+        else       out.push_back(kCborNull);
+    }
+    return out;
+}
+
+ChainProof Serializer::decode_chain_proof(const uint8_t* data, size_t len) {
+    CborReader r(data, len);
+    if (r.r_arr() != 10) throw SerializationError("ChainProof: expected 10 fields");
+    ChainProof p{};
+    p.block              = dec_block(r);
+    p.in_branch          = dec_merkle_proof(r);
+    p.branch             = dec_branch_state(r);
+    p.in_person.siblings = dec_keyed_recs(r);
+    p.summary            = dec_block(r);
+    p.in_cut.siblings    = dec_keyed_recs(r);
+    p.period             = r.r_uint();
+    p.epoch              = r.r_uint();
+    for (auto* path : {&p.summary_path, &p.block_path})
+        if (!r.r_null()) *path = dec_key_path(r);
+    r.expect_end();
+    return p;
+}
+
 std::vector<uint8_t> Serializer::encode(const SummaryProof& proof) {
     Buf out;
     w_arr(out, 2);

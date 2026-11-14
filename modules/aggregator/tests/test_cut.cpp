@@ -524,3 +524,157 @@ TEST(CutServer, TwoAggregatorsWithTheSameBlocksShowOneRoot) {
         EXPECT_NE(body.find("\"count\":3"), std::string::npos) << body;
     }
 }
+
+// ── Manifests and chain proofs (sync.md §13.9, sync.md §13.10) ────────────────
+
+namespace {
+
+std::vector<uint8_t> manifest_bytes(Chain& c, const Block& summary) {
+    return Serializer::encode_manifest(*c.storage->get_summary_manifest(summary.address));
+}
+
+} // namespace
+
+TEST(CutProof, AManifestIsTakenOnlyWhenItGivesTheSummarysRoot) {
+    const Now t;
+    Chain a("ma"), b("mb");
+    Agg   agg("manifests");
+    (void)a.stub(kHigh, t.base + 1);
+    const Block sa = a.summary(kLeaf, t.base + 2);
+    const Block sb = b.summary(kLeaf, t.base + 2);
+    agg.take(a, kLeaf);
+    agg.take(b, kLeaf);
+    const Hash ha = Crypto::hash_block(sa);
+    const auto good = manifest_bytes(a, sa);
+
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, ha, good), ManifestAdmission::stored);
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, ha, good), ManifestAdmission::known);
+    EXPECT_EQ(agg.storage->get_summary_manifest(ha), good);
+    // Another chain's list for this summary, a list changed, junk.
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sb), good),
+              ManifestAdmission::rejected);
+    auto changed = *a.storage->get_summary_manifest(sa.address);
+    changed.front().tip_index += 1;
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sb),
+                                     Serializer::encode_manifest(changed)),
+              ManifestAdmission::rejected);
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sb), {0x01}),
+              ManifestAdmission::rejected);
+    // A summary not here; a block that is not a summary; a list too large.
+    Chain c("mc");
+    const Block sc = c.summary(kLeaf, t.base + 2);
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sc), manifest_bytes(c, sc)),
+              ManifestAdmission::unknown_summary);
+    const Block stub = a.bc->get_branch(a.uid, kHigh).front();
+    agg.take(a, kHigh);
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(stub), good),
+              ManifestAdmission::rejected);
+    EXPECT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sb),
+                                     std::vector<uint8_t>(kSummaryManifestMax + 1, 0x80)),
+              ManifestAdmission::too_large);
+    EXPECT_EQ(agg.storage->all_summary_manifest_hashes(), std::vector<Hash>{ha});
+}
+
+TEST(CutProof, TheAggregatorAssemblesAProofAThirdChainChecks) {
+    const Now t;
+    Chain a("pa"), b("pb"), c("pc"), d("pd");
+    Agg   agg("assemble");
+    const Block h0 = a.stub(kHigh, t.base + 1);
+    (void)a.stub(kHigh, t.base + 2);
+    const Block l0 = a.stub(kLeaf, t.base + 3);
+    const Block sa = a.summary(kLeaf, t.base + 4);
+    agg.take(a, kLeaf);
+    agg.take(a, kHigh);
+    ASSERT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sa), manifest_bytes(a, sa)),
+              ManifestAdmission::stored);
+    const Block sc = c.summary(kLeaf, t.base + 4);          // in the round, no manifest
+    agg.take(c, kLeaf);
+    (void)d.stub(kHigh, t.base + 1);
+    const Block sd = d.summary(kLeaf, t.base + 4);           // its high branch's blocks not here
+    agg.take(d, kLeaf);
+    ASSERT_EQ(admit_summary_manifest(*agg.storage, Crypto::hash_block(sd), manifest_bytes(d, sd)),
+              ManifestAdmission::stored);
+    const Cut cut = agg.cut(t.e);
+    const KeyedTree tree = cut_tree(cut);
+
+    std::string why;
+    for (const Block* blk : {&h0, &l0}) {
+        const auto proof = assemble_chain_proof(*agg.storage, agg.keys, cut, tree, a.uid,
+                                                blk->address.node_index, blk->address.block_index, why);
+        ASSERT_TRUE(proof.has_value()) << why;
+        // A third chain holds the root alone, nothing else.
+        const auto bytes = Serializer::encode(*proof);
+        const ChainProof read = Serializer::decode_chain_proof(bytes.data(), bytes.size());
+        const ChainProofResult r = ChainProofCheck::verify(read, cut.root);
+        EXPECT_TRUE(r.ok()) << ChainProofCheck::failure_text(r.failure);
+        EXPECT_TRUE(r.summary_signature_checked);
+        EXPECT_TRUE(r.block_signature_checked);
+    }
+    // Each reason for no proof.
+    EXPECT_FALSE(assemble_chain_proof(*agg.storage, agg.keys, cut, tree, b.uid, kLeaf, 0, why));
+    EXPECT_NE(why.find("not in round"), std::string::npos) << why;
+    EXPECT_FALSE(assemble_chain_proof(*agg.storage, agg.keys, cut, tree, c.uid, kLeaf, 0, why));
+    EXPECT_NE(why.find("no manifest"), std::string::npos) << why;
+    EXPECT_FALSE(assemble_chain_proof(*agg.storage, agg.keys, cut, tree, a.uid, kHigh, 7, why));
+    EXPECT_NE(why.find("newer than the summary"), std::string::npos) << why;
+    EXPECT_FALSE(assemble_chain_proof(*agg.storage, agg.keys, cut, tree, a.uid, 12345u, 0, why));
+    EXPECT_NE(why.find("is not in the chain's summary"), std::string::npos) << why;
+    EXPECT_FALSE(assemble_chain_proof(*agg.storage, agg.keys, cut, tree, d.uid, kHigh, 0, why));
+    EXPECT_NE(why.find("not all here"), std::string::npos) << why;
+    (void)sc;
+}
+
+TEST(CutProof, TheRoutesTakeGiveAndPassManifestsAndProofs) {
+    const Now t;
+    Chain a("ra2"), outsider("rx2");
+    Agg   first("rfirst"), second("rsecond");
+    const Block h0 = a.stub(kHigh, t.base + 1);
+    const Block sa = a.summary(kLeaf, t.base + 2);
+    first.take(a, kLeaf);
+    first.take(a, kHigh);
+    const Timestamp closing = static_cast<Timestamp>((t.e + 1) * kP + 10);
+    const std::string mhex = hex(Crypto::hash_block(sa).bytes);
+    const auto bytes = manifest_bytes(a, sa);
+    const std::string body(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    {
+        LiveCut one(*first.storage, 18995, closing);
+        auto res = one.cli.Post("/summaries/" + mhex, body, "application/cbor");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 200);
+        res = one.cli.Post("/summaries/" + std::string(64, 'a'), body, "application/cbor");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 404);
+        res = one.cli.Post("/summaries/" + mhex, std::string(kSummaryManifestMax + 1, '\x80'),
+                           "application/cbor");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 413);
+        res = one.get("/summaries/" + mhex);
+        ASSERT_TRUE(res && res->status == 200);
+        EXPECT_EQ(res->body, body);
+        res = one.get("/summaries/manifest");
+        ASSERT_TRUE(res && res->status == 200);
+        EXPECT_NE(res->body.find(mhex), std::string::npos);
+
+        // The proof of a's block in the closed round.
+        res = one.get(round_path(t.e) + "/proof/" + hex(a.uid.bytes) + "/" + std::to_string(kHigh) + "/0");
+        ASSERT_TRUE(res && res->status == 200) << (res ? res->body : "no answer");
+        const ChainProof p = Serializer::decode_chain_proof(
+            reinterpret_cast<const uint8_t*>(res->body.data()), res->body.size());
+        const Cut cut = build_cut(*first.storage, first.keys, kP, t.e, closing);
+        EXPECT_TRUE(ChainProofCheck::verify(p, cut.root).ok());
+        EXPECT_EQ(Crypto::hash_block(p.block), Crypto::hash_block(h0));
+        res = one.get(round_path(t.e) + "/proof/" + hex(outsider.uid.bytes) + "/" + std::to_string(kLeaf) + "/0");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 404);
+        EXPECT_NE(res->body.find("not in round"), std::string::npos);
+
+        // The neighbour pulls the manifest through the same door.
+        LiveCut two(*second.storage, 18996, closing, {"http://127.0.0.1:18995"});
+        bool arrived = false;
+        for (int i = 0; i < 100 && !arrived; ++i) {
+            arrived = second.storage->get_summary_manifest(Crypto::hash_block(sa)).has_value();
+            if (!arrived) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        EXPECT_TRUE(arrived) << "the manifest did not pass to the neighbour within 10s";
+    }
+}
