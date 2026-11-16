@@ -115,7 +115,7 @@ check "каждая ветка подтверждается" "$yes" "$BRANCHES"
 P="$(bcx anna summary prove --node $FIRM 2>/dev/null)"
 SUM="$(field summary <<<"$P")"; PROOF="$(field proof <<<"$P")"
 run anna summary verify --summary "$SUM" --proof "$PROOF" | grep '^входит' | show
-# Подделка: последний байт отпечатка вершины ветки (начало доказательства) — другой.
+# Подделка: последний байт хеша вершины ветки (начало доказательства) — другой.
 FORGED="${PROOF:0:20}$([[ "${PROOF:20:1}" == "0" ]] && echo 1 || echo 0)${PROOF:21}"
 OUT="$(run anna summary verify --summary "$SUM" --proof "$FORGED")"; printf '%s\n' "$OUT" | show
 check "подделанное доказательство не сходится" "$(count "$OUT" '^не сходится')" "1"

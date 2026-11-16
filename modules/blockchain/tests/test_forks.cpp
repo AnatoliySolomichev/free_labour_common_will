@@ -259,7 +259,7 @@ TEST(Forks, TheThiefCannotCrowdOutTheOwnersRecord) {
     for (int i = 0; i <= static_cast<int>(IStorage::kBeside); ++i) {
         thieves.push_back(std::make_unique<Chain>(owner, "crowd_record_t" + std::to_string(i)));
         Chain& t = *thieves.back();
-        t.now += 7 * (i + 1);                              // свои отпечатки у каждой копии
+        t.now += 7 * (i + 1);                              // свои хеши у каждой копии
         t.stop(kLeaf, kParent, t.keys.at(kParent));         // №1
         forged.push_back(t.stop(kLeaf, kParent, t.keys.at(kParent)));   // №2
     }

@@ -169,7 +169,7 @@ struct Node {
 ```cpp
 struct Block {
     BlockAddress             address;
-    Hash                     prev_hash;          // хеш пред. блока; у index 0 — отпечаток блока рождения (у корня — его записи)
+    Hash                     prev_hash;          // хеш пред. блока; у index 0 — хеш блока рождения (у корня — его записи)
     Timestamp                timestamp_claimed;  // время, заявленное автором
     BlockType                type;
     std::vector<uint8_t>     payload;            // CBOR-payload (структура зависит от type)
@@ -193,7 +193,7 @@ struct MergePayload {
 };
 ```
 
-CBOR — карта из ключей 0, 1, 2 в порядке полей. Снимок слияния снят 2026-11-14 (blockchain.md §11.12), его ключи не переиспользуются: 3 — `merkle_root`, 4 — `hll_hash`, отпечаток счётчика HLL, 5 — `validated_depth`. `decode_merge_payload` читает и старые блоки — карту из пяти ключей (0, 1, 2, 3, 5) и из шести (0–5), — отбрасывая снятые поля. Payload хранится байтами, поэтому отпечатки старых блоков не меняются.
+CBOR — карта из ключей 0, 1, 2 в порядке полей. Снимок слияния снят 2026-11-14 (blockchain.md §11.12), его ключи не переиспользуются: 3 — `merkle_root`, 4 — `hll_hash`, хеш счётчика HLL, 5 — `validated_depth`. `decode_merge_payload` читает и старые блоки — карту из пяти ключей (0, 1, 2, 3, 5) и из шести (0–5), — отбрасывая снятые поля. Payload хранится байтами, поэтому хеши старых блоков не меняются.
 
 `MergeSnapshot` с кодеком (`Serializer::encode(MergeSnapshot)`, `decode_snapshot`) и `IStorage::put_snapshot`/`get_snapshot` удалены тем же решением. Таблица `snapshots` в старом хранилище больше не открывается и остаётся лежать: хранилище с ней открывается и работает.
 
@@ -212,7 +212,7 @@ struct KeyRotationPayload {
 // Блок REVOCATION лежит в ветке предка (blockchain.md §6.7).
 struct LastGood {
     BlockIndex index;                // номер последнего верного блока
-    Hash       hash;                 // его отпечаток
+    Hash       hash;                 // его хеш
 };
 
 struct RevocationPayload {
@@ -231,7 +231,7 @@ struct RevocationPayload {
 ```cpp
 struct BranchTipInfo {
     BlockAddress         tip_address;  // адрес последнего блока (или NodeIndex с block_index=−1 если ветка пуста)
-    Hash                 tip_hash;     // hash(последнего блока) или отпечаток блока рождения, если ветка пуста
+    Hash                 tip_hash;     // hash(последнего блока) или хеш блока рождения, если ветка пуста
     KeyPath              path;         // путь ключа до узла ветки (для верификации), см. ниже
     std::optional<Block> tip_block;    // последний блок, если есть
 };
@@ -268,7 +268,7 @@ struct KeyedRec {                 // узел дерева по ключам: х
 struct BranchState {              // состояние одной ветки цепи
     NodeIndex  node;              // узел ветки
     BlockIndex tip_index;         // номер последнего блока
-    Hash       tip_hash;          // его отпечаток
+    Hash       tip_hash;          // его хеш
     Hash       blocks_root;       // корень Меркла над блоками 0 … tip_index
 };
 
@@ -378,7 +378,7 @@ public:
                        const PublicKey& key) noexcept;
 
     // Хеш узла (по канонической CBOR-сериализации). С 2026-11-02 нужен только корню:
-    // отпечаток его записи — начало ветки корня (branch_origin)
+    // хеш его записи — начало ветки корня (branch_origin)
     static Hash hash_node(const Node& node);
 
     // Хеш блока (по канонической CBOR-сериализации, с подписью)
@@ -953,7 +953,7 @@ public:
 
     // Отзыв ключа узла записью в ветке предка (blockchain.md §6.7): по умолчанию —
     // родителя, выше — по желанию. replacement_pubkey нет — стоп-кран;
-    // last_good — отпечаток последнего верного блока отзываемой ветки,
+    // last_good — хеш последнего верного блока отзываемой ветки,
     // он обязан быть в этом хранилище (правило 12); без своей копии ветки
     // его вместе с блоками до него приносит restore_branch.
     // Бросает: CryptoError, StorageError, NodeNotFoundError, RevocationError,
@@ -1137,7 +1137,7 @@ session_alice.check_partner_half(answer, after_half, tip_bob, now());
 - **v0.11** — счётчик HLL снят (решение участника 2026-11-14, `blockchain.md §11.12`): `HllSketch` удалён; `MergeSnapshot` — один `merkle_root`, без `hll`, `sketch_hash()`, `estimate()`; `MergePayload` без `hll_hash`; `write_half` и `check_partner_half` работают с одним корнем.
 - **v0.10** — печать паролем (решение участника 2026-11-13, `blockchain.md §4.5`): `Crypto::seal`, `Crypto::open_sealed`, `Crypto::Strength`.
 - **v0.9** — уступка мест рядом: `keep_external_block` и `keep_node` с правилом уступки; `Validator::owners_block`, `Validator::node_stands`; сменённый ключ замены признаётся в правилах 6 и 10 (`sync.md §10.11.3`).
-- **v0.8** — развилки чужих цепей (решение участника 2026-11-13, `sync.md §10.11.3`): `IStorage::keep_external_block`, `IStorage::external_blocks_at`, `IStorage::keep_node`, `IStorage::nodes_at`, `IStorage::kBeside`; таблицы `external_beside` и `nodes_beside`; `Validator::standing_node`; записи на номере читаются все, считается первая по правилу 10; рождения и записи замены ищутся по отпечатку; `birth_stands` принимает рождение заменой после линии.
+- **v0.8** — развилки чужих цепей (решение участника 2026-11-13, `sync.md §10.11.3`): `IStorage::keep_external_block`, `IStorage::external_blocks_at`, `IStorage::keep_node`, `IStorage::nodes_at`, `IStorage::kBeside`; таблицы `external_beside` и `nodes_beside`; `Validator::standing_node`; записи на номере читаются все, считается первая по правилу 10; рождения и записи замены ищутся по хешу; `birth_stands` принимает рождение заменой после линии.
 - **v0.7** — блок замены (решение участника 2026-11-02, `blockchain.md §6.7`, правило 9): `Blockchain::take_replacement`, `Validator::replacement_record`; в `BranchRevocationStatus` — `awaiting_replacement`, `line`, `continuation_off_line`; эпоха замены начинается только её блоком.
 - **v0.6** — узел без подписи (решение участника 2026-11-02, `blockchain.md §11.2`): `Node::parent_hash` и `Node::parent_sig` убраны, `Node::root_sig` — самоподпись корня; узел — вывод из блока рождения (`node_born`), начало ветки — `branch_origin`. `KeyPath` = {root, births, changes, records}, `RevocationCertificate` и `BranchTipInfo` несут его; `KeyPathCert::key_at`, `Validator::key_at`. `BlockType::KEY_REPLACEMENT`, `ReplacementPayload`. `verify_node_path` и `check_birth` убраны.
 - **v0.5** — линия без своей копии ветки (2026-11-02, `blockchain.md §6.7`, правило 12): `Validator::check_continuation`, `Blockchain::restore_branch`.

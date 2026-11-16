@@ -503,7 +503,7 @@ TEST_F(RevocationTest, AStopLeavesBlocksInQuestionUntilTheLine) {
     EXPECT_EQ(st.blocks[1], BlockRevocationStatus::OUTSIDE_LINE);
 }
 
-// Ни одного верного блока: отзыв называет точку до блока №0 — отпечаток блока рождения.
+// Ни одного верного блока: отзыв называет точку до блока №0 — хеш блока рождения.
 TEST_F(RevocationTest, ALineCanEndBeforeTheFirstBlock) {
     bc_->append_data_block(root_kp_.pub, 7, {0x01}, kp7_, 1'000LL);
     const Hash before = storage_->get_node(root_kp_.pub, 7).birth.hash;

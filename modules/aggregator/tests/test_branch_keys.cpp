@@ -335,7 +335,7 @@ TEST(BranchKeys, TheOwnersLateBlocksOnTheNamedLineComeIn) {
 }
 
 // Развилка (blockchain.md §6.7 правило 13): второй блок на занятом адресе агрегатор не
-// теряет — первый остаётся на месте, соперник лежит в стороне по отпечатку и
+// теряет — первый остаётся на месте, соперник лежит в стороне по хешу и
 // виден в GET /forks/<цепь>; его смена ключа не выучивается.
 TEST(BranchKeys, AForkIsKeptAsEvidence) {
     Chain a("fork");
