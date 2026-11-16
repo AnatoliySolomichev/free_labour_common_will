@@ -792,7 +792,7 @@ static RevFetchResult fetch_import_revocations(LmdbStorage& storage,
 
 // ── Write helper: encode + append DATA block ──────────────────────────────────
 
-static void upload_block(Context& ctx, const std::string& via, const Block& block);
+static bool upload_block(Context& ctx, const std::string& via, const Block& block);
 static bool publish_key_path(const std::string& via, const IStorage& storage,
                              const UserId& chain, NodeIndex node, bool* place_taken = nullptr);
 
@@ -6797,10 +6797,12 @@ static SummaryPayload summary_payload(const Block& b) {
 
 // A summary goes up with its manifest beside it (sync.md §13.10): with it the
 // aggregator assembles proofs of this chain's blocks for others.
-static void upload_summary(Context& ctx, const std::string& via, const Block& s) {
-    upload_block(ctx, via, s);
+// True when the aggregator holds the summary on its number: only then is the
+// chain checked in (sync.md §13.2, rule 2).
+static bool upload_summary(Context& ctx, const std::string& via, const Block& s) {
+    if (!upload_block(ctx, via, s)) return false;
     const auto manifest = ctx.storage.get_summary_manifest(s.address);
-    if (!manifest) return;
+    if (!manifest) return true;
     const auto bytes = Serializer::encode_manifest(*manifest);
     httplib::Client cli(via);
     cli.set_connection_timeout(5);
@@ -6810,6 +6812,7 @@ static void upload_summary(Context& ctx, const std::string& via, const Block& s)
     if (!res || res->status != 200)
         std::cerr << "the summary's manifest did not go up to " << via << ": "
                   << (res ? "answer " + std::to_string(res->status) : std::string("no answer")) << "\n";
+    return true;
 }
 
 // Before a merge the vertex writes a summary, when one is due, so that the
@@ -7175,6 +7178,21 @@ static void save_cut_path(const fs::path& data_dir, const CutRound& r, const cha
 
 // The chain's path in a round, checked: «in, the path checks», «not in, the
 // absence checks», or why not. `steps` — the path's length when in.
+// The round's leaf under my chain against this device (sync.md §13.5): the
+// same block, a block this device does not hold, or another block on that
+// number. The last two are worth a word: another device of mine, a chain
+// rolled back, or somebody writing with my key.
+static std::string own_leaf_note(Context& ctx, const Block& leaf) {
+    const auto tip = ctx.storage.branch_tip_index(leaf.address.user_id, leaf.address.node_index);
+    if (!tip.has_value() || leaf.address.block_index > *tip)
+        return "this device does not hold that summary: it was written on another device "
+               "of mine, or by someone holding my key";
+    const Block mine = ctx.storage.get_block(leaf.address);
+    if (Crypto::hash_block(mine).bytes == Crypto::hash_block(leaf).bytes) return "";
+    return "this device holds ANOTHER block on that number: the branch is forked "
+           "(blockchain.md §6.7 rule 13)";
+}
+
 struct CutVerdict {
     bool                           in = false, ok = false;
     std::string                    why;     // when not ok, or a warning when ok
@@ -7309,10 +7327,12 @@ static int cmd_cut_status(const fs::path& data_dir, int argc, char** argv) {
         chainsync::cut_window({P, r.epoch}, from, to);
         const auto mine = own_summary_in(ctx, from, to);
         const CutVerdict v = check_chain_in_cut(ctx, via, r, ctx.user_id);
-        if (v.in && v.ok)
+        if (v.in && v.ok) {
             std::cout << "  me: in the round — my path checks (" << v.path->proof.siblings.size()
                       << " steps)" << (v.why.empty() ? "" : "; ⚠ " + v.why) << "\n";
-        else if (v.in)
+            const std::string note = own_leaf_note(ctx, v.path->summary);
+            if (!note.empty()) std::cout << "  ⚠ my leaf there: " << note << "\n";
+        } else if (v.in)
             std::cout << "  me: in the round, but " << v.why << "\n";
         else if (v.ok)
             std::cout << "  me: not in the round — the proof of absence checks"
@@ -7345,8 +7365,10 @@ static int cmd_cut_status(const fs::path& data_dir, int argc, char** argv) {
     const auto open_mine = own_summary_in(ctx, from, to);
     std::cout << "open round " << latest->open_epoch << ": " << latest->open_count
               << " chain(s) checked in so far; me: "
-              << (open_mine ? "checked in (summary #" + std::to_string(open_mine->address.block_index) +
-                                  " of branch " + std::to_string(open_mine->address.node_index) + ")"
+              // What this device wrote; whether the aggregator holds it, bc cut join tells.
+              << (open_mine ? "summary #" + std::to_string(open_mine->address.block_index) +
+                                  " of branch " + std::to_string(open_mine->address.node_index) +
+                                  " is written for it"
                             : std::string("not yet — bc cut join"))
               << "\n";
     return 0;
@@ -7369,10 +7391,16 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
     Timestamp from = 0, to = 0;
     chainsync::cut_window({P, E}, from, to);
     if (const auto have = own_summary_in(ctx, from, to)) {
+        const bool taken = upload_summary(ctx, via, *have);   // on the aggregator, once more
+        if (!taken) {
+            std::cout << "round " << E << ": NOT checked in — summary #"
+                      << have->address.block_index << " of branch " << have->address.node_index
+                      << " is written, but " << via << " does not hold it; nothing written\n";
+            return 1;
+        }
         std::cout << "round " << E << ": checked in already — summary #"
                   << have->address.block_index << " of branch " << have->address.node_index
                   << "; nothing written\n";
-        upload_summary(ctx, via, *have);                  // it is on the aggregator, once more
         return 0;
     }
     // The confirmation (sync.md §13.6): the sample of the last closed round
@@ -7380,7 +7408,7 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
     const auto  samples_s = flag_val(argc, argv, "--samples");
     const uint64_t samples = samples_s.empty() ? 30 : std::stoull(samples_s);
     std::optional<SeenCut> seen;
-    std::string unconfirmed;
+    std::string unconfirmed, kept, leaf_note;
     if (!latest->closed) {
         unconfirmed = "no round closed yet";
     } else if (samples == 0) {
@@ -7394,6 +7422,12 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
         chainsync::cut_window({r.period, r.epoch}, wfrom, wto);
         const bool had = own_summary_in(ctx, wfrom, wto).has_value();
         const CutVerdict v = had ? check_chain_in_cut(ctx, via, r, ctx.user_id) : CutVerdict{};
+        if (v.in && v.ok) {                               // the path it checked stays with the chain
+            save_cut_path(data_dir, r, *v.path);
+            kept      = "round " + std::to_string(r.epoch) + ": kept in " +
+                        fs::relative(cut_path_file(data_dir, r.period, r.epoch), data_dir).string();
+            leaf_note = own_leaf_note(ctx, v.path->summary);
+        }
         if (chainsync::may_confirm(o.all_passed(), had, v.in && v.ok)) {
             seen = SeenCut{r.period, r.epoch, r.root};
         } else if (!o.all_passed()) {
@@ -7408,16 +7442,23 @@ static int cmd_cut_join(const fs::path& data_dir, int argc, char** argv) {
         }
     }
     const Block s = ctx.bc.write_summary(ctx.user_id, leaf, ctx.working_kp, now, seen);
-    upload_summary(ctx, via, s);
-    std::cout << "round " << E << ": checked in — summary #" << s.address.block_index
-              << " of branch " << leaf << ", " << summary_payload(s).state.count << " branch(es)\n";
+    const bool taken = upload_summary(ctx, via, s);
+    if (taken)
+        std::cout << "round " << E << ": checked in — summary #" << s.address.block_index
+                  << " of branch " << leaf << ", " << summary_payload(s).state.count
+                  << " branch(es)\n";
+    else
+        std::cout << "round " << E << ": NOT checked in — summary #" << s.address.block_index
+                  << " of branch " << leaf << " is written, but " << via << " did not take it\n";
+    if (!kept.empty()) std::cout << "  my path in " << kept << "\n";
+    if (!leaf_note.empty()) std::cout << "  ⚠ my leaf there: " << leaf_note << "\n";
     if (seen)
         std::cout << "  confirms round " << seen->epoch << ": root "
                   << to_hex(seen->root.hash.bytes).substr(0, 16) << "…, " << seen->root.count
                   << " chain(s)\n";
     else
         std::cout << "  confirms no round: " << unconfirmed << "\n";
-    return 0;
+    return taken ? 0 : 1;
 }
 
 static std::optional<CutRound> cut_round_asked(const std::string& via, int argc, char** argv,
@@ -7804,6 +7845,8 @@ static int cmd_cut_path(const fs::path& data_dir, int argc, char** argv) {
                   << fs::relative(cut_path_file(data_dir, r->period, r->epoch), data_dir).string()
                   << "\n";
         if (!v.why.empty()) std::cout << "⚠ " << v.why << "\n";
+        const std::string note = own_leaf_note(ctx, v.path->summary);
+        if (!note.empty()) std::cout << "⚠ my leaf: " << note << "\n";
         return 0;
     }
     if (!v.in && v.ok) {
@@ -9023,9 +9066,14 @@ static void attach_emission_link(Context& ctx, records::Transfer& t) {
 }
 
 // Best-effort upload so the receiver can fetch the block from the aggregator.
-static void upload_block(Context& ctx, const std::string& via, const Block& block) {
+// True when the aggregator now holds the block on its number; false when it
+// refused it, could not be reached, or keeps it aside as the rival of a fork.
+static bool upload_block(Context& ctx, const std::string& via, const Block& block) {
     std::string answer;
     const int status = send_block(ctx, via, block, &answer);
+    const bool fork     = status == 200 && answer.find("\"fork\"") != std::string::npos;
+    const bool in_place = answer.find("\"in_place\":true") != std::string::npos;
+    const bool taken    = status == 200 && (!fork || in_place);
     if (status == 200 && answer.find("\"fork\"") != std::string::npos &&
         answer.find("\"in_place\":true") != std::string::npos)
         std::cerr << "Uploaded to " << via << " — this block now holds its number; the "
@@ -9056,6 +9104,7 @@ static void upload_block(Context& ctx, const std::string& via, const Block& bloc
                      "branch's key (sync.md §10.10)\n";
     else
         std::cerr << "upload to " << via << " failed — receiver can't fetch it yet\n";
+    return taken;
 }
 
 // bc block push [--leaf L] --via URL
